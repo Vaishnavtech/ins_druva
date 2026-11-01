@@ -1,0 +1,56 @@
+package com.insdruva.app
+
+import android.content.Context
+import android.hardware.*
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.StreamHandler {
+    private lateinit var manager: SensorManager
+    private val types = listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_MAGNETIC_FIELD)
+    private var sink: EventChannel.EventSink? = null
+
+    override fun configureFlutterEngine(engine: FlutterEngine) {
+        super.configureFlutterEngine(engine)
+        manager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val messenger = engine.dartExecutor.binaryMessenger
+        MethodChannel(messenger, "druva/info").setMethodCallHandler { call, result ->
+            if (call.method != "sensors") result.notImplemented()
+            else result.success(types.mapNotNull { type ->
+                manager.getDefaultSensor(type)?.let {
+                    mapOf("type" to type, "name" to it.name, "resolution" to it.resolution,
+                        "range" to it.maximumRange, "minDelayUs" to it.minDelay)
+                }
+            })
+        }
+        EventChannel(messenger, "druva/imu").setStreamHandler(this)
+    }
+
+    override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+        sink = events
+        for (type in types) {
+            val sensor = manager.getDefaultSensor(type)
+            if (sensor == null || !manager.registerListener(this, sensor, 10000)) {
+                if (type == Sensor.TYPE_MAGNETIC_FIELD) continue
+                events.error("sensor", "Required motion sensor unavailable", null)
+                onCancel(null)
+                break
+            }
+        }
+    }
+    override fun onCancel(arguments: Any?) {
+        manager.unregisterListener(this)
+        sink = null
+    }
+    override fun onSensorChanged(event: SensorEvent) {
+        sink?.success(listOf(event.sensor.type, event.timestamp, event.values[0].toDouble(),
+            event.values[1].toDouble(), event.values[2].toDouble(), event.accuracy))
+    }
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    override fun onDestroy() {
+        onCancel(null)
+        super.onDestroy()
+    }
+}
