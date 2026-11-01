@@ -55,7 +55,7 @@ class NavigatorEngine {
   Vector3 gyroAdjustment = Vector3.zero();
   Vector3? quietReference;
   double quietSeconds = 0;
-  bool get resting => quietSeconds >= 0.8;
+  bool get resting => quietSeconds >= 0.4;
 
   void resetQuiet() {
     quietSeconds = 0;
@@ -158,7 +158,7 @@ class NavigatorEngine {
     if (type == 4) {
       // Integrate bias-corrected angular rate in the rotating device frame.
       final omega = value - gyroscope.mean - gyroAdjustment;
-      if (restUpdates && omega.length > 0.035) resetQuiet();
+      if (restUpdates && omega.length > 0.02) resetQuiet();
       final angle = omega.length * dt;
       if (angle > 0) {
         attitude =
@@ -173,15 +173,22 @@ class NavigatorEngine {
     }
     // Resolve acceleration in world axes and remove gravity along world Z.
     linear = attitude.rotate(value) - Vector3(0, 0, gravity);
+    // Weak continuous attitude correction when acceleration is near gravity.
+    if ((value.length - gravity).abs() < 0.3) {
+      final weakCorr = Attitude.level(attitude.rotate(value));
+      final wg = 1 - math.exp(-dt / 15);
+      attitude = (Attitude(1 + wg * (weakCorr.w - 1), weakCorr.v * wg).unit() * attitude).unit();
+      linear = attitude.rotate(value) - Vector3(0, 0, gravity);
+    }
     if (phase == Phase.paused) return;
     if (restUpdates) {
       final spin = raw[4]! - gyroscope.mean - gyroAdjustment;
-      final tolerance = (4 * accelerometer.noise).clamp(0.06, 0.18);
+      final tolerance = (3 * accelerometer.noise).clamp(0.04, 0.12);
       quietReference ??= value.clone();
-      if (spin.length > 0.035 ||
+      if (spin.length > 0.02 ||
           (value.length - gravity).abs() > tolerance ||
           // Allow a modest tilt error to recover while measurements are quiet.
-          linear.length > 0.6 ||
+          linear.length > 0.35 ||
           (value - quietReference!).length > tolerance) {
         resetQuiet();
       } else {
@@ -214,6 +221,8 @@ class NavigatorEngine {
       distance += step.length;
       groundDistance += math.sqrt(step.x * step.x + step.y * step.y);
       velocity = velocity + linear * dt;
+      // Exponential velocity decay limits drift from residual bias.
+      velocity = velocity * math.exp(-dt * 0.3);
       elapsed += dt;
     }
     lastIntegration = ns;
