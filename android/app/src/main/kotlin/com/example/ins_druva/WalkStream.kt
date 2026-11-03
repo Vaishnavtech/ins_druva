@@ -15,7 +15,10 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
         onCancel(null)
-        val session = Session(events)
+        val options = arguments as? Map<*, *>
+        val pathHz = (options?.get("pathHz") as? Int)?.takeIf { it in listOf(10,20,40) } ?: 10
+        val headingHz = (options?.get("headingHz") as? Int)?.takeIf { it in listOf(0,10,20,40) } ?: 0
+        val session = Session(events, pathHz, headingHz)
         active = session
         try {
             val service = Intent(context, WalkService::class.java)
@@ -34,15 +37,17 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
     }
 
     private data class Sample(val t: Long, val v: FloatArray)
-    private inner class Session(val events: EventChannel.EventSink) : SensorEventListener {
+    private inner class Session(val events: EventChannel.EventSink, pathHz: Int, headingHz: Int) : SensorEventListener {
         val thread = HandlerThread("Walk sensors").apply { start() }
         val worker = Handler(thread.looper)
-        val models = WalkModels(context)
+        val models = WalkModels(context, pathHz, headingHz)
         @Volatile var stopped = false
         val rotation = manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
             ?: manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
         val queues = List(3) { ArrayDeque<Sample>() }
         var next = 0L
+        var lastBearingPacket = 0L
+        var phoneAngle: Double? = null
         var epoch = 0
         var lastOutput = 0L
         val watchdog = object : Runnable {
@@ -112,9 +117,16 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
                         val row = index % 3 * 3
                         matrix[row]*v[0] + matrix[row+1]*v[1] + matrix[row+2]*v[2]
                     }
-                    models.add(features)?.let { output ->
-                        lastOutput = SystemClock.elapsedRealtime()
-                        val packet = listOf(next, epoch) + output.map { it.toDouble() }
+                    // The second matrix column is the phone top edge in world coordinates.
+                    val east = matrix[1].toDouble()
+                    val north = matrix[4].toDouble()
+                    if (east*east + north*north > 0.04) phoneAngle = kotlin.math.atan2(east,north)
+                    val output = models.add(features)
+                    if (output != null || next - lastBearingPacket >= 25_000_000L) {
+                        val packet = listOf(next, epoch, output?.get(0)?.toDouble(), output?.get(1)?.toDouble(),
+                            models.bodyAngle, phoneAngle)
+                        if (output != null) lastOutput = SystemClock.elapsedRealtime()
+                        lastBearingPacket = next
                         ui.post { if (active === this && !stopped) events.success(packet) }
                     }
                     next += 5_000_000L

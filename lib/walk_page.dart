@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
+import 'package:flutter/scheduler.dart';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-const _mint = Color(0xff83f4cd);
+part 'trail_view.dart';
+
+const _mint = Color(0xff91cfff);
 const _canvas = Color(0xff101a20);
 
 enum _Phase { ready, walking, paused, summary }
@@ -17,12 +21,14 @@ class _Fix {
     this.speed,
     this.heading,
     this.distance,
-    this.segment,
-  );
+    this.segment, [
+    this.phone,
+  ]);
   final Offset point;
-  final double seconds, speed, heading, distance;
+  final double seconds, speed, distance;
+  final double? heading, phone;
   final int segment;
-  List<num> get json => [
+  List<num?> get json => [
     point.dx,
     point.dy,
     seconds,
@@ -30,14 +36,16 @@ class _Fix {
     heading,
     distance,
     segment,
+    phone,
   ];
   factory _Fix.read(List v) => _Fix(
     Offset(v[0].toDouble(), v[1].toDouble()),
     v[2].toDouble(),
     v[3].toDouble(),
-    v[4].toDouble(),
+    (v[4] as num?)?.toDouble(),
     v[5].toDouble(),
     v[6] as int,
+    v.length > 7 ? (v[7] as num?)?.toDouble() : null,
   );
 }
 
@@ -61,21 +69,19 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
   final clock = Stopwatch();
   StreamSubscription<dynamic>? stream;
   Timer? tick, replay;
-  late final followAnimation = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 350),
-  );
-  late final trailAnimation = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 110),
-  );
+  final bearing = ValueNotifier<double?>(null);
   var phase = _Phase.ready;
-  var follow = true, chord = false, speedColors = false, details = false;
+  var chord = false, speedColors = false, details = false;
+  int pathHz = 10, headingHz = 0, fitRequest = 0, sceneId = 0;
+  bool bodyMode = false;
+  double movingTime = 0;
+  bool bodyReady = false;
+  double? phoneHeading, bodyHeading;
+  int lastHud = 0;
   var generation = 0, segment = 0, index = 0;
   int? timestamp, epoch;
-  double scale = 7, baseScale = 7, totalTime = 0;
-  Offset center = Offset.zero, focalWorld = Offset.zero;
-  Size view = Size.zero;
+  double totalTime = 0;
+
   String? error;
   Directory? folder;
   File? latest;
@@ -91,6 +97,17 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
   void initState() {
     super.initState();
     _storage();
+    const MethodChannel('druva/info')
+        .invokeListMethod<int>('walkRates')
+        .then((rates) {
+          if (mounted && rates != null && phase == _Phase.ready) {
+            setState(() {
+              pathHz = rates[0];
+              headingHz = rates[1];
+            });
+          }
+        })
+        .catchError((Object _) {});
     tick = Timer.periodic(const Duration(seconds: 1), (_) {
       if (phase == _Phase.walking && mounted) setState(() {});
     });
@@ -129,8 +146,9 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
       fixes.clear();
       clock.reset();
       started = DateTime.now();
-      center = Offset.zero;
-      scale = 7;
+      sceneId++;
+      chord = false;
+      bodyMode = headingHz > 0;
       details = false;
       totalTime = 0;
       segment = 0;
@@ -140,56 +158,83 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
       phase = _Phase.walking;
       timestamp = null;
       epoch = null;
-      follow = true;
+      movingTime = 0;
+      bodyReady = false;
+      phoneHeading = null;
+      bodyHeading = null;
+      bearing.value = null;
+      lastHud = 0;
       error = null;
       segment++;
     });
     clock.start();
-    stream = channel.receiveBroadcastStream().listen(
-      (dynamic event) {
-        if (!mounted || id != generation) return;
-        final e = event as List;
-        final t = e[0] as int;
-        final same =
-            timestamp != null &&
-            epoch == e[1] &&
-            t > timestamp! &&
-            t - timestamp! <= 300000000;
-        final dt = same ? (t - timestamp!) / 1e9 : 0.0;
-        if (!same && timestamp != null) segment++;
-        timestamp = t;
-        epoch = e[1] as int;
-        final velocity = Offset(e[2] as double, -(e[3] as double));
-        final previous = fix;
-        final point = previous.point + velocity * dt;
-        setState(
-          () => fixes.add(
-            _Fix(
-              point,
-              same ? previous.seconds + dt : clock.elapsedMilliseconds / 1000,
-              velocity.distance,
-              math.atan2(e[4] as double, e[5] as double),
-              previous.distance + velocity.distance * dt,
-              segment,
-            ),
-          ),
+    stream = channel
+        .receiveBroadcastStream({'pathHz': pathHz, 'headingHz': headingHz})
+        .listen(
+          (dynamic event) {
+            if (!mounted || id != generation) return;
+            final e = event as List;
+            final t = e[0] as int;
+            final sourceEpoch = e[1] as int;
+            if (epoch != sourceEpoch) {
+              timestamp = null;
+              if (epoch != null) segment++;
+              epoch = sourceEpoch;
+              movingTime = 0;
+              bodyReady = false;
+            }
+            bodyHeading = (e[4] as num?)?.toDouble();
+            phoneHeading = (e[5] as num?)?.toDouble();
+            bearing.value = bodyMode
+                ? (bodyReady ? bodyHeading : null)
+                : phoneHeading;
+            if (e[2] == null) return;
+            final same =
+                timestamp != null &&
+                epoch == e[1] &&
+                t > timestamp! &&
+                t - timestamp! <= 300000000;
+            final dt = same ? (t - timestamp!) / 1e9 : 0.0;
+            if (!same && timestamp != null) segment++;
+            timestamp = t;
+            epoch = e[1] as int;
+            final velocity = Offset(e[2] as double, -(e[3] as double));
+            final previous = fix;
+            final point = previous.point + velocity * dt;
+            if (!bodyReady) {
+              movingTime = velocity.distance >= .25 ? movingTime + dt : 0;
+              bodyReady = movingTime >= 2;
+            }
+            fixes.add(
+              _Fix(
+                point,
+                same ? previous.seconds + dt : clock.elapsedMilliseconds / 1000,
+                velocity.distance,
+                bodyReady ? bodyHeading : null,
+                previous.distance + velocity.distance * dt,
+                segment,
+                phoneHeading,
+              ),
+            );
+            if (t - lastHud >= 90000000 || fixes.length == 1) {
+              lastHud = t;
+              setState(() {});
+            }
+          },
+          onError: (Object e) {
+            if (id == generation && mounted) {
+              _pause();
+              setState(
+                () => error = e is PlatformException
+                    ? e.message
+                    : 'Motion tracking is unavailable.',
+              );
+            }
+          },
+          onDone: () {
+            if (id == generation && mounted) _pause();
+          },
         );
-        trailAnimation.forward(from: 0);
-      },
-      onError: (Object e) {
-        if (id == generation && mounted) {
-          _pause();
-          setState(
-            () => error = e is PlatformException
-                ? e.message
-                : 'Motion tracking is unavailable.',
-          );
-        }
-      },
-      onDone: () {
-        if (id == generation && mounted) _pause();
-      },
-    );
   }
 
   void _pause() {
@@ -227,6 +272,9 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
       await temp.writeAsString(
         jsonEncode({
           'duration': totalTime,
+          'headingMode': bodyMode ? 'body' : 'phone',
+          'pathHz': pathHz,
+          'headingHz': headingHz,
           'points': fixes.map((f) => f.json).toList(),
         }),
         flush: true,
@@ -253,6 +301,8 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
         fixes
           ..clear()
           ..addAll(rows);
+        sceneId++;
+        bodyMode = data['headingMode'] != 'phone';
         totalTime = (data['duration'] as num).toDouble();
         index = rows.length - 1;
         phase = _Phase.summary;
@@ -268,45 +318,81 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
   }
 
   void _fit() {
-    var box = Rect.fromPoints(Offset.zero, Offset.zero);
-    for (final f in fixes) {
-      box = box.expandToInclude(Rect.fromPoints(f.point, f.point));
-    }
-    center = box.center;
-    follow = false;
-    scale = math
-        .min(
-          (view.width - 60) / (box.width + 1),
-          (view.height - 58) / (box.height + 1),
-        )
-        .clamp(.02, 24.0);
+    fitRequest++;
   }
 
-  void _recenter() {
-    final from = center;
-    followAnimation.stop();
-    final animation = CurvedAnimation(
-      parent: followAnimation,
-      curve: Curves.easeOutCubic,
+  Future<void> _settings() async {
+    var path = pathHz, heading = headingHz;
+    final apply = await showModalBottomSheet<bool>(
+      context: context,
+      builder: (sheet) => StatefulBuilder(
+        builder: (context, update) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Walk settings',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const Text('Rates apply to your next walk.'),
+                const SizedBox(height: 16),
+                const Text('Path updates · ResNet'),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final hz in [10, 20, 40])
+                      ChoiceChip(
+                        label: Text('$hz Hz'),
+                        selected: path == hz,
+                        onSelected: (_) => update(() => path = hz),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                const Text('Body-facing updates · LSTM'),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final hz in [0, 10, 20, 40])
+                      ChoiceChip(
+                        label: Text(hz == 0 ? 'Off' : '$hz Hz'),
+                        selected: heading == hz,
+                        onSelected: (_) => update(() => heading = hz),
+                      ),
+                  ],
+                ),
+                Text(
+                  heading == 0
+                      ? 'Handheld · arrow points where you aim the phone.'
+                      : 'Body facing · arrow appears after sustained walking.',
+                ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: () => Navigator.pop(sheet, true),
+                  child: const Text('Save settings'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
-    void move() {
-      if (mounted) {
-        setState(() => center = Offset.lerp(from, fix.point, animation.value)!);
+    if (apply == true && mounted) {
+      setState(() {
+        pathHz = path;
+        headingHz = heading;
+      });
+      try {
+        await const MethodChannel(
+          'druva/info',
+        ).invokeMethod('saveWalkRates', [path, heading]);
+      } on MissingPluginException {
+        return;
       }
     }
-
-    animation.addListener(move);
-    followAnimation
-        .forward(from: 0)
-        .orCancel
-        .then((_) {
-          if (mounted) setState(() => follow = true);
-        })
-        .catchError((Object _) {})
-        .whenComplete(() {
-          animation.removeListener(move);
-          animation.dispose();
-        });
   }
 
   void _play() {
@@ -335,8 +421,7 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
     stream?.cancel();
     tick?.cancel();
     replay?.cancel();
-    followAnimation.dispose();
-    trailAnimation.dispose();
+    bearing.dispose();
     super.dispose();
   }
 
@@ -361,6 +446,33 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (!ready && fixes.isNotEmpty)
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onVerticalDragEnd: (d) {
+                        final v = d.primaryVelocity ?? 0;
+                        if (v.abs() > 60) setState(() => details = v < 0);
+                      },
+                      onTap: () => setState(() => details = !details),
+                      child: Semantics(
+                        button: true,
+                        label: 'Expand or collapse walk insights',
+                        child: SizedBox(
+                          height: 18,
+                          width: double.infinity,
+                          child: Center(
+                            child: Container(
+                              width: 36,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: Colors.white38,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   if (error != null)
                     Text(
                       error!,
@@ -385,7 +497,10 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                         _metric(
                           'From start',
                           _meters(fix.point.distance),
-                          () => setState(() => chord = !chord),
+                          () => setState(() {
+                            chord = !chord;
+                            if (chord) _fit();
+                          }),
                         ),
                       ],
                     ),
@@ -459,8 +574,9 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                                     phase = _Phase.ready;
                                     details = false;
                                     fixes.clear();
-                                    center = Offset.zero;
-                                    scale = 7;
+                                    sceneId++;
+                                    chord = false;
+                                    bearing.value = null;
                                   });
                                 },
                           child: const Text('Done'),
@@ -501,6 +617,10 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                       if (ready)
                         PopupMenuButton<String>(
                           onSelected: (v) async {
+                            if (v == 'settings') {
+                              await _settings();
+                              return;
+                            }
                             if (v == 'tools') {
                               await Navigator.of(context).push(
                                 MaterialPageRoute(builder: widget.instruments),
@@ -546,6 +666,10 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                           },
                           itemBuilder: (_) => const [
                             PopupMenuItem(
+                              value: 'settings',
+                              child: Text('Walk settings'),
+                            ),
+                            PopupMenuItem(
                               value: 'history',
                               child: Text('Walk history'),
                             ),
@@ -559,80 +683,17 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                   ),
                 ),
                 Expanded(
-                  child: LayoutBuilder(
-                    builder: (context, box) {
-                      view = box.biggest;
-                      final anchor = view.center(Offset.zero);
-                      return Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          GestureDetector(
-                            onScaleStart: (d) {
-                              followAnimation.stop();
-                              baseScale = scale;
-                              focalWorld =
-                                  (d.localFocalPoint - anchor) / scale + center;
-                            },
-                            onScaleUpdate: (d) => setState(() {
-                              follow = false;
-                              scale = (baseScale * d.scale).clamp(.02, 80.0);
-                              center =
-                                  focalWorld -
-                                  (d.localFocalPoint - anchor) / scale;
-                            }),
-                            child: AnimatedBuilder(
-                              animation: trailAnimation,
-                              builder: (context, _) {
-                                final live =
-                                    active &&
-                                    fixes.length > 1 &&
-                                    fixes[fixes.length - 2].segment ==
-                                        fix.segment;
-                                final point = live
-                                    ? Offset.lerp(
-                                        fixes[fixes.length - 2].point,
-                                        fix.point,
-                                        trailAnimation.value,
-                                      )!
-                                    : fix.point;
-                                if (follow) {
-                                  final delta = point - center;
-                                  final margin =
-                                      math.min(view.width, view.height) *
-                                      .12 /
-                                      scale;
-                                  if (delta.distance > margin) {
-                                    center =
-                                        point - delta / delta.distance * margin;
-                                  }
-                                }
-                                return CustomPaint(
-                                  painter: _RoutePainter(
-                                    fixes,
-                                    summary ? index : fixes.length - 1,
-                                    center,
-                                    point,
-                                    scale,
-                                    chord,
-                                    speedColors,
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                          if (!follow && !ready)
-                            Positioned(
-                              right: 12,
-                              top: 8,
-                              child: IconButton.filledTonal(
-                                tooltip: 'Recenter',
-                                onPressed: _recenter,
-                                icon: const Icon(Icons.my_location),
-                              ),
-                            ),
-                        ],
-                      );
-                    },
+                  child: _TrailView(
+                    key: ValueKey(sceneId),
+                    fixes: fixes,
+                    index: summary ? index : fixes.length - 1,
+                    liveHeading: bearing,
+                    live: active,
+                    chord: chord,
+                    fitRequest: fitRequest,
+                    legend: speedColors,
+                    body: bodyMode,
+                    review: summary,
                   ),
                 ),
                 ConstrainedBox(
@@ -662,6 +723,7 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                 value,
                 style: const TextStyle(
                   fontSize: 21,
+                  fontFeatures: [ui.FontFeature.tabularFigures()],
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -769,121 +831,6 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
       ],
     );
   }
-}
-
-class _RoutePainter extends CustomPainter {
-  _RoutePainter(
-    this.fixes,
-    this.index,
-    this.center,
-    this.point,
-    this.scale,
-    this.chord,
-    this.speedColors,
-  );
-  final List<_Fix> fixes;
-  final int index;
-  final Offset center, point;
-  final double scale;
-  final bool chord, speedColors;
-  @override
-  void paint(Canvas c, Size s) {
-    c.clipRect(Offset.zero & s);
-    final mid = s.center(Offset.zero);
-    Offset p(Offset world) => mid + (world - center) * scale;
-    final grid = Paint()..color = const Color(0xff203139);
-    final step = math.pow(2, (math.log(44 / scale) / math.ln2).round()) * scale;
-    final origin = p(Offset.zero);
-    for (double x = origin.dx % step; x < s.width; x += step) {
-      c.drawLine(Offset(x, 0), Offset(x, s.height), grid);
-    }
-    for (double y = origin.dy % step; y < s.height; y += step) {
-      c.drawLine(Offset(0, y), Offset(s.width, y), grid);
-    }
-    c.drawCircle(
-      origin,
-      7,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
-        ..color = Colors.white60,
-    );
-    if (index < 0) {
-      for (final radius in [23.0, 46.0]) {
-        c.drawCircle(
-          origin,
-          radius,
-          Paint()
-            ..color = _mint.withValues(alpha: .13)
-            ..style = PaintingStyle.stroke,
-        );
-      }
-      c.drawCircle(origin, 3, Paint()..color = _mint);
-      final label = TextPainter(
-        text: const TextSpan(
-          text: 'STARTING POINT',
-          style: TextStyle(
-            color: Colors.white60,
-            fontSize: 10,
-            letterSpacing: 2,
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      label.paint(c, origin + Offset(-label.width / 2, 55));
-      return;
-    }
-    final pen = Paint()
-      ..strokeWidth = 3
-      ..strokeCap = StrokeCap.round;
-    for (var i = 1; i <= index; i++) {
-      if (fixes[i].segment != fixes[i - 1].segment) continue;
-      pen.color = speedColors
-          ? Color.lerp(
-              const Color(0xff6aa9ff),
-              const Color(0xfff4bc67),
-              (fixes[i].speed / 2.2).clamp(0, 1),
-            )!
-          : _mint;
-      c.drawLine(
-        p(fixes[i - 1].point),
-        p(i == index ? point : fixes[i].point),
-        pen,
-      );
-    }
-    final tip = p(point);
-    if (chord && (tip - origin).distance > 1) {
-      final delta = tip - origin;
-      final length = delta.distance;
-      final visibleStart = math.max(
-        0.0,
-        length - math.max(s.width, s.height) * 2,
-      );
-      for (double d = visibleStart; d < length; d += 10) {
-        c.drawLine(
-          origin + delta * (d / length),
-          origin + delta * (math.min(d + 5, length) / length),
-          Paint()..color = Colors.white70,
-        );
-      }
-    }
-    c.save();
-    c.translate(tip.dx, tip.dy);
-    c.rotate(fixes[index].heading);
-    c.drawPath(
-      Path()
-        ..moveTo(0, -19)
-        ..lineTo(9, -4)
-        ..lineTo(-9, -4)
-        ..close(),
-      Paint()..color = _mint,
-    );
-    c.drawCircle(Offset.zero, 7, Paint()..color = Colors.white);
-    c.restore();
-  }
-
-  @override
-  bool shouldRepaint(_RoutePainter old) => true;
 }
 
 class _SpeedPainter extends CustomPainter {

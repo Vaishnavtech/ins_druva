@@ -15,26 +15,36 @@ class WalkReplayTest {
         assumeTrue("Generate the reference with export_ronin.py --fixture-only", assets.list("")!!.contains("motion.bin"))
         fun floats(name: String) = ByteBuffer.wrap(assets.open(name).use { it.readBytes() })
             .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-        val input = floats("motion.bin")
-        val expected = floats("expected.bin")
-        var predictions = 0
-        var worst = 0f
-        WalkModels(instrumentation.targetContext).use { models ->
-            models.load()
-            val frame = FloatArray(6)
-            while (input.hasRemaining()) {
-                input.get(frame)
-                models.add(frame)?.let { output ->
+        for ((pathHz, bodyHz) in listOf(10 to 10, 20 to 40, 40 to 20, 40 to 0)) {
+            val input = floats("motion.bin")
+            val expected = floats("expected.bin")
+            var frameCount = 0
+            var predictions = 0
+            var worst = 0f
+            WalkModels(instrumentation.targetContext, pathHz, bodyHz).use { models ->
+                models.load()
+                val frame = FloatArray(6)
+                while (input.hasRemaining()) {
+                    input.get(frame)
+                    frameCount++
+                    val output = models.add(frame)
+                    val due = frameCount >= 200 && frameCount % (200 / pathHz) == 0
+                    assertEquals("velocity cadence at frame $frameCount", due, output != null)
+                    if (output == null) continue
                     predictions++
-                    output.forEach { value ->
-                        val reference = expected.get()
-                        worst = maxOf(worst, abs(value - reference))
-                        assertEquals("prediction $predictions", reference, value, 0.0002f)
+                    if (frameCount % 20 == 0) {
+                        output.forEachIndexed { axis, value ->
+                            val reference = expected.get()
+                            if (axis < 2 || bodyHz != 0) {
+                                worst = maxOf(worst, abs(value-reference))
+                                assertEquals("frame $frameCount axis $axis", reference, value, 0.0002f)
+                            }
+                        }
                     }
                 }
             }
+            assertEquals(0, expected.remaining())
+            android.util.Log.i("WalkReplay", "Path $pathHz, body $bodyHz: $predictions predictions, maximum difference $worst")
         }
-        assertEquals(0, expected.remaining())
-        android.util.Log.i("WalkReplay", "$predictions predictions, maximum absolute difference $worst")
     }
 }

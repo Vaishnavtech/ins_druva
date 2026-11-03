@@ -28,7 +28,7 @@ def weights(name):
 
 
 class StreamingHeading(nn.Module):
-    """Use the trained recurrent state across successive 20-frame chunks."""
+    """Use the trained recurrent state across successive fixed-length chunks."""
     def __init__(self, network):
         super().__init__()
         self.network = network
@@ -59,6 +59,7 @@ def main():
     parser.add_argument("upstream", type=Path, help="Sachini/ronin checkout")
     parser.add_argument("--recording", type=Path, help="Optional float32 .npy [N,6] at 200 Hz, world gyro then accel")
     parser.add_argument("--fixture-only", action="store_true", help="Generate an Android replay fixture from PyTorch")
+    parser.add_argument("--heading-only", action="store_true")
     args = parser.parse_args()
     if sys.platform == "win32":
         os.environ.setdefault("FLATC_EXECUTABLE", str(Path(sys.executable).parent / "flatc.exe"))
@@ -76,7 +77,7 @@ def main():
     speed.load_state_dict(weights("resnet"))
     speed.eval()
     windows = [trace[i:i+200].T.contiguous()[None] for i in range(0, len(trace)-199, 100)]
-    if not args.fixture_only:
+    if not args.fixture_only and not args.heading_only:
         export("resnet", speed, (windows[0],), [((w,), (speed(w),)) for w in windows])
     heading = LSTMSeqNetwork(6, 2, 1, "cpu", lstm_size=50, lstm_layers=3)
     heading.load_state_dict({k.removeprefix("network."): v for k, v in weights("body_heading").items()})
@@ -95,15 +96,16 @@ def main():
         torch.stack(expected).numpy().astype("<f4").tofile(dest / "expected.bin")
         print(f"Wrote {len(expected)} Android replay predictions")
         return
-    cases = []
-    for i in range(0, len(trace)-19, 20):
-        inputs = (trace[None, i:i+20].contiguous(), hidden, cell)
-        direction, hidden, cell = streaming(*inputs)
-        torch.testing.assert_close(direction, predictions[:, i+19], atol=1e-5, rtol=1e-5)
-        cases.append((inputs, (direction, hidden, cell)))
-    export("body_heading", streaming, cases[0][0], cases)
-
+    for chunk in (5, 10, 20):
+        hidden, cell = heading.init_weights()
+        cases = []
+        for i in range(0, len(trace)-chunk+1, chunk):
+            inputs = (trace[None, i:i+chunk].contiguous(), hidden, cell)
+            direction, hidden, cell = streaming(*inputs)
+            torch.testing.assert_close(direction, predictions[:, i+chunk-1], atol=1e-5, rtol=1e-5)
+            cases.append((inputs, (direction, hidden, cell)))
+        name = "body_heading" if chunk == 20 else f"body_heading_{chunk}"
+        export(name, streaming, cases[0][0], cases)
 
 if __name__ == "__main__":
     main()
-
