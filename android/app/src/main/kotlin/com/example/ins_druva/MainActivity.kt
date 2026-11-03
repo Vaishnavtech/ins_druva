@@ -17,7 +17,20 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
         manager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val messenger = engine.dartExecutor.binaryMessenger
         MethodChannel(messenger, "druva/info").setMethodCallHandler { call, result ->
-            if (call.method != "sensors") result.notImplemented()
+            val prefs = getSharedPreferences("ins_instruments", Context.MODE_PRIVATE)
+            if (call.method == "peak") result.success(prefs.getFloat("peak", 0f).toDouble())
+            else if (call.method == "stride") result.success(prefs.getFloat("stride", 0.70f).toDouble())
+            else if (call.method == "saveStride") {
+                prefs.edit().putFloat("stride", (call.arguments as Number).toFloat()).apply()
+                result.success(null)
+            }
+            else if (call.method == "savePeak") {
+                val peak = (call.arguments as Number).toFloat()
+                prefs.edit().putFloat("peak", maxOf(peak, prefs.getFloat("peak", 0f))).apply()
+                result.success(null)
+            }
+            else if (call.method == "recordDirectory") result.success((getExternalFilesDir(null) ?: filesDir).absolutePath)
+            else if (call.method != "sensors") result.notImplemented()
             else result.success(types.mapNotNull { type ->
                 manager.getDefaultSensor(type)?.let {
                     mapOf("type" to type, "name" to it.name, "resolution" to it.resolution,

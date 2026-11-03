@@ -3,22 +3,90 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ins_druva/engine.dart';
 
 void main() {
+  test('Offset accelerometer timestamps preserve rotation and translation', () {
+    for (final forward in [0.0, 1.0]) {
+      final engine = NavigatorEngine(calibrationSeconds: 1, restUpdates: false)
+        ..phase = Phase.calibrating;
+      var ns = 0;
+      for (int i = 0; i < 150; i++) {
+        ns += 10000000;
+        engine.add(4, ns, Vector3.zero());
+        engine.add(1, ns + 4000000, Vector3(0, 0, 9.81));
+      }
+      for (int i = 1; i <= 100; i++) {
+        ns += 10000000;
+        engine.add(4, ns, Vector3(0, 1, 0));
+        final angle = i * 0.01 + 0.004;
+        engine.add(
+          1,
+          ns + 4000000,
+          Vector3(
+            forward * math.cos(angle) - 9.81 * math.sin(angle),
+            0,
+            forward * math.sin(angle) + 9.81 * math.cos(angle),
+          ),
+        );
+      }
+      expect(engine.position.x, closeTo(forward * 0.5, 1e-8));
+      expect(engine.position.z, closeTo(0, 1e-8));
+    }
+  });
+  test(
+    'Vehicle retains cruise speed through a turn and stops after braking',
+    () {
+      final e = NavigatorEngine(calibrationSeconds: 1, restUpdates: false)
+        ..phase = Phase.calibrating;
+      var ns = 0;
+      void run(int samples, double acceleration, double yawRate) {
+        for (int i = 0; i < samples; i++) {
+          ns += 10000000;
+          e.add(4, ns, Vector3(0, 0, yawRate));
+          e.add(1, ns, Vector3(acceleration, 0, 9.81));
+        }
+      }
+
+      run(150, 0, 0);
+      run(100, 1, 0);
+      run(300, 0, 0);
+      expect(e.velocity.x, closeTo(1, 1e-8));
+      expect(e.position.x, closeTo(3.5, 1e-8));
+      expect(e.peakAcceleration, closeTo(1, 1e-8));
+      // Rotate the device as the vehicle coasts, then brake in world -X.
+      run(100, 0, math.pi);
+      run(100, 1, 0);
+      expect(e.velocity.length, closeTo(0, 1e-8));
+      expect(e.position.x, closeTo(5, 1e-8));
+    },
+  );
   test("Stationary tilt correction recovers across mounting orientations", () {
-    for (final up in [Vector3(1, 2, 3), Vector3(-2, 1, -3), Vector3(0, 0, -1)]) {
+    for (final up in [
+      Vector3(1, 2, 3),
+      Vector3(-2, 1, -3),
+      Vector3(0, 0, -1),
+    ]) {
       final gravity = up.normalized() * 9.81;
-      final e = NavigatorEngine(calibrationSeconds: 1)..phase = Phase.calibrating;
+      final e = NavigatorEngine(calibrationSeconds: 1)
+        ..phase = Phase.calibrating;
       var ns = 0;
       void sample() {
         ns += 10000000;
         e.add(4, ns, Vector3.zero());
         e.add(1, ns, gravity);
       }
-      for (var i = 0; i < 120; i++) { sample(); }
+
+      for (var i = 0; i < 120; i++) {
+        sample();
+      }
       // Inject three degrees of roll error while the device remains stationary.
       final halfAngle = math.pi / 120;
-      e.attitude = Attitude(math.cos(halfAngle), Vector3(math.sin(halfAngle), 0, 0)) * e.attitude;
-      for (var i = 0; i < 1000; i++) { sample(); }
+      e.attitude =
+          Attitude(math.cos(halfAngle), Vector3(math.sin(halfAngle), 0, 0)) *
+          e.attitude;
+      for (var i = 0; i < 1000; i++) {
+        sample();
+      }
       expect(e.resting, isTrue);
+      expect(e.groundDistance, lessThan(0.05));
       expect(e.linear.length, lessThan(0.003));
       expect(e.velocity.length, 0);
     }

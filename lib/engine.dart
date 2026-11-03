@@ -20,6 +20,15 @@ class Attitude {
     return a + t * w + v.cross(t);
   }
 
+  // Apply body angular rate for a signed interval (also used to time-align samples).
+  Attitude advance(Vector3 rate, double seconds) {
+    final speed = rate.length;
+    if (speed == 0 || seconds == 0) return this;
+    final half = speed * seconds / 2;
+    return (this * Attitude(math.cos(half), rate * (math.sin(half) / speed)))
+        .unit();
+  }
+
   // Shortest rotation that maps measured gravity (device up) onto world +Z.
   factory Attitude.level(Vector3 gravity) {
     final up = gravity.normalized();
@@ -51,7 +60,28 @@ enum Phase { standby, calibrating, tracking, paused, review }
 class NavigatorEngine {
   final double calibrationSeconds;
   final bool restUpdates;
-  NavigatorEngine({this.calibrationSeconds = 4, this.restUpdates = true});
+  NavigatorEngine({
+    this.calibrationSeconds = 4,
+    this.restUpdates = true,
+    this.stepLength,
+  });
+  final double? stepLength;
+  double? walkHeading;
+  final headingWindow = <(int, double)>[];
+  bool topEdgeReliable = false;
+  int steps = 0;
+  int? trough, lastFootfall, calibrationReset;
+  double gaitSignal = 0;
+  double get calibrationProgress => startTime == null
+      ? 0
+      : (((math.max(times[1] ?? 0, times[4] ?? 0) - startTime!) * 1e-9) /
+                calibrationSeconds)
+            .clamp(0, 1);
+  double peakAcceleration = 0;
+  int? lastStepPulse;
+  Vector3? quietGravity;
+  Vector3 gyroRate = Vector3.zero();
+
   Vector3 gyroAdjustment = Vector3.zero();
   Vector3? quietReference;
   double quietSeconds = 0;
@@ -60,6 +90,7 @@ class NavigatorEngine {
   void resetQuiet() {
     quietSeconds = 0;
     quietReference = null;
+    quietGravity = null;
   }
 
   Phase phase = Phase.standby;
@@ -72,8 +103,70 @@ class NavigatorEngine {
   int? startTime, lastIntegration;
   double elapsed = 0, distance = 0, groundDistance = 0, gravity = 9.81;
   int gaps = 0;
+  void resetGait() {
+    trough = null;
+    lastFootfall = null;
+    gaitSignal = 0;
+    if (stepLength != null) velocity = Vector3.zero();
+  }
+
+  void updateWalkHeading(Attitude pose, double dt, int ns) {
+    final top = pose.rotate(Vector3(0, 1, 0));
+    topEdgeReliable = top.x * top.x + top.y * top.y >= 0.09;
+    headingWindow.removeWhere((p) => ns - p.$1 > 220000000);
+    if (topEdgeReliable) {
+      final angle = math.atan2(top.y, top.x);
+      headingWindow.add((ns, angle));
+      // Median over a short time window rejects isolated wrist excursions.
+      final offsets =
+          headingWindow
+              .map(
+                (p) =>
+                    math.atan2(math.sin(p.$2 - angle), math.cos(p.$2 - angle)),
+              )
+              .toList()
+            ..sort();
+      final target = angle + offsets[offsets.length ~/ 2];
+      // Circular smoothing avoids a jump at +/- pi and damps brief wrist turns.
+      final error = target - (walkHeading ?? target);
+      walkHeading =
+          (walkHeading ?? target) +
+          math.atan2(math.sin(error), math.cos(error)) *
+              (1 - math.exp(-dt / 0.30));
+    }
+  }
+
+  void updateWalk(double magnitude, double dt, int ns) {
+    // Require unloading followed by a load peak. Rotation alone produces neither.
+    gaitSignal +=
+        (magnitude - gravity - gaitSignal) * (1 - math.exp(-dt / 0.045));
+    if (gaitSignal < -0.36) trough = ns;
+    final previous = lastFootfall;
+    if (previous == null || ns - previous > 1500000000)
+      velocity = Vector3.zero();
+    if (gaitSignal < 0.65 ||
+        trough == null ||
+        ns - trough! > 700000000 ||
+        (previous != null && ns - previous < 280000000) ||
+        walkHeading == null)
+      return;
+    trough = null;
+    lastFootfall = ns;
+    final delta =
+        Vector3(math.cos(walkHeading!), math.sin(walkHeading!), 0) *
+        stepLength!;
+    position += delta;
+    groundDistance += stepLength!;
+    distance += stepLength!;
+    steps++;
+    if (previous != null && ns - previous <= 1500000000) {
+      velocity = delta / ((ns - previous) * 1e-9);
+    }
+  }
+
   void pause() {
     resetQuiet();
+    resetGait();
     phase = Phase.paused;
     lastIntegration = null;
   }
@@ -125,6 +218,7 @@ class NavigatorEngine {
                 (accelerometer.count > 0 &&
                     (value - accelerometer.mean).length > 0.4);
       if (moved || dt > 0.2) {
+        calibrationReset = ns;
         startTime = null;
         accelerometer = Samples();
         gyroscope = Samples();
@@ -151,6 +245,7 @@ class NavigatorEngine {
         dt > 0.2 ||
         (ns - (times[type == 4 ? 1 : 4] ?? 0)).abs() > 100000000) {
       gaps++;
+      resetGait();
       resetQuiet();
       lastIntegration = null;
       return;
@@ -159,45 +254,45 @@ class NavigatorEngine {
       // Integrate bias-corrected angular rate in the rotating device frame.
       final omega = value - gyroscope.mean - gyroAdjustment;
       if (restUpdates && omega.length > 0.02) resetQuiet();
-      final angle = omega.length * dt;
-      if (angle > 0) {
-        attitude =
-            (attitude *
-                    Attitude(
-                      math.cos(angle / 2),
-                      omega * (math.sin(angle / 2) / omega.length),
-                    ))
-                .unit();
-      }
+      attitude = attitude.advance(omega, dt);
+      gyroRate = omega;
       return;
     }
-    // Resolve acceleration in world axes and remove gravity along world Z.
-    linear = attitude.rotate(value) - Vector3(0, 0, gravity);
-    // Weak continuous attitude correction when acceleration is near gravity.
-    if ((value.length - gravity).abs() < 0.3) {
-      final weakCorr = Attitude.level(attitude.rotate(value));
-      final wg = 1 - math.exp(-dt / 15);
-      attitude = (Attitude(1 + wg * (weakCorr.w - 1), weakCorr.v * wg).unit() * attitude).unit();
-      linear = attitude.rotate(value) - Vector3(0, 0, gravity);
-    }
+    // Project to this accelerometer timestamp without advancing the gyro clock.
+    final lag = (ns - times[4]!) * 1e-9;
+    Attitude sampleAttitude() => attitude.advance(gyroRate, lag);
+    linear = sampleAttitude().rotate(value) - Vector3(0, 0, gravity);
     if (phase == Phase.paused) return;
+    peakAcceleration = math.max(peakAcceleration, linear.length);
+    if (stepLength != null) updateWalkHeading(sampleAttitude(), dt, ns);
     if (restUpdates) {
       final spin = raw[4]! - gyroscope.mean - gyroAdjustment;
       final tolerance = (3 * accelerometer.noise).clamp(0.04, 0.12);
+      // A gait-like pulse is evidence of motion, never a prerequisite for travel.
+      if ((value.length - gravity) > 1.2) lastStepPulse = ns;
+      final recentPulse =
+          lastStepPulse != null && ns - lastStepPulse! < 500000000;
       quietReference ??= value.clone();
-      if (spin.length > 0.02 ||
+      if (recentPulse ||
+          spin.length > 0.02 ||
           (value.length - gravity).abs() > tolerance ||
           // Allow a modest tilt error to recover while measurements are quiet.
-          linear.length > 0.35 ||
+          linear.length > 0.6 ||
           (value - quietReference!).length > tolerance) {
         resetQuiet();
       } else {
         quietSeconds += dt;
+        quietGravity ??= value.clone();
+        quietGravity =
+            quietGravity! +
+            (value - quietGravity!) * (1 - math.exp(-dt / 0.15));
       }
       if (resting) {
         // Correct roll/pitch in the navigation frame with a gradual rotation
         // toward vertical. Gravity supplies no absolute heading information.
-        final correction = Attitude.level(attitude.rotate(value));
+        final correction = Attitude.level(
+          sampleAttitude().rotate(quietGravity!),
+        );
         final gain = 1 - math.exp(-dt / 1.5);
         attitude =
             (Attitude(
@@ -207,12 +302,19 @@ class NavigatorEngine {
                     attitude)
                 .unit();
         gyroAdjustment += spin * (1 - math.exp(-dt / 5));
-        linear = attitude.rotate(value) - Vector3(0, 0, gravity);
+        linear = sampleAttitude().rotate(value) - Vector3(0, 0, gravity);
+        resetGait();
         velocity = Vector3.zero();
         if (lastIntegration != null) elapsed += dt;
         lastIntegration = ns;
         return;
       }
+    }
+    if (stepLength != null) {
+      updateWalk(value.length, dt, ns);
+      elapsed += dt;
+      lastIntegration = ns;
+      return;
     }
     if (lastIntegration != null) {
       // Integrate world-frame acceleration. The map uses only X and Y.
@@ -221,8 +323,7 @@ class NavigatorEngine {
       distance += step.length;
       groundDistance += math.sqrt(step.x * step.x + step.y * step.y);
       velocity = velocity + linear * dt;
-      // Exponential velocity decay limits drift from residual bias.
-      velocity = velocity * math.exp(-dt * 0.3);
+
       elapsed += dt;
     }
     lastIntegration = ns;
