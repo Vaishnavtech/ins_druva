@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'engine.dart';
 import 'trace_map.dart';
+import 'walk_page.dart';
 
 void main() => runApp(const DruvaApp());
 
@@ -13,8 +14,9 @@ class DruvaApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'INS DRUVA',
+    debugShowCheckedModeBanner: false,
     theme: ThemeData.dark(useMaterial3: true),
-    home: const Console(),
+    home: WalkPage(instruments: (_) => const Console()),
   );
 }
 
@@ -27,7 +29,6 @@ class Console extends StatefulWidget {
 class _ConsoleState extends State<Console> with WidgetsBindingObserver {
   var engine = NavigatorEngine(),
       baseline = NavigatorEngine(restUpdates: false);
-  String? turnaround;
   final points = <Offset>[], accuracy = <int, int>{};
   List sensors = [];
   String status = 'Checking sensors';
@@ -109,7 +110,6 @@ class _ConsoleState extends State<Console> with WidgetsBindingObserver {
     )..phase = Phase.calibrating;
     baseline = NavigatorEngine(calibrationSeconds: duration, restUpdates: false)
       ..phase = Phase.calibrating;
-    turnaround = null;
     points.clear();
     accuracy.clear();
     lastSeen.clear();
@@ -502,15 +502,6 @@ class _ConsoleState extends State<Console> with WidgetsBindingObserver {
                   alignment: WrapAlignment.center,
                   spacing: 8,
                   children: [
-                    if (turnaround != null) Text(turnaround!),
-                    if (p == Phase.tracking && turnaround == null)
-                      TextButton(
-                        onPressed: () => setState(
-                          () => turnaround =
-                              'At turnaround: aided ${f(engine.position.length)} m · raw ${f(baseline.position.length)} m',
-                        ),
-                        child: const Text('Mark turnaround'),
-                      ),
                     if (p == Phase.review) review(),
                     if (stream == null)
                       DropdownButton<bool>(

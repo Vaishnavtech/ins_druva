@@ -1,8 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH"/>
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <application
         android:label="INS DRUVA"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
+        <service android:name=".WalkService" android:exported="false" android:stopWithTask="true" android:foregroundServiceType="health"/>
         <activity
             android:name=".MainActivity"
             android:exported="true"

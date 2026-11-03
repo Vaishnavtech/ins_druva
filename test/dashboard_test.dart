@@ -9,7 +9,7 @@ void main() {
   ) async {
     for (final size in [const Size(360, 720), const Size(720, 360)]) {
       await tester.binding.setSurfaceSize(size);
-      await tester.pumpWidget(const DruvaApp());
+      await tester.pumpWidget(const MaterialApp(home: Console()));
       await tester.pump();
       expect(
         tester.getRect(find.byType(TraceMap)).width,

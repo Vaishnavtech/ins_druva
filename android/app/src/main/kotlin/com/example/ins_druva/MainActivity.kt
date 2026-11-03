@@ -8,6 +8,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.StreamHandler {
+    private lateinit var walk: WalkStream
     private lateinit var manager: SensorManager
     private val types = listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_MAGNETIC_FIELD)
     private var sink: EventChannel.EventSink? = null
@@ -38,6 +39,8 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
                 }
             })
         }
+        walk = WalkStream(applicationContext)
+        EventChannel(messenger, "druva/walk").setStreamHandler(walk)
         EventChannel(messenger, "druva/imu").setStreamHandler(this)
     }
 
@@ -64,6 +67,7 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     override fun onDestroy() {
         onCancel(null)
+        if (::walk.isInitialized) walk.onCancel(null)
         super.onDestroy()
     }
 }
