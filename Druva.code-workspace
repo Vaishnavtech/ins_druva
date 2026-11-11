@@ -1,0 +1,6 @@
+{
+  "folders": [
+    { "name": "Druva mobile app", "path": "." },
+    { "name": "Druva map editor", "path": "../ins_druva_map_editor" }
+  ]
+}

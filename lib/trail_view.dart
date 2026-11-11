@@ -12,8 +12,26 @@ const double _ribbonHalf = 0.7; // ribbon half-width in metres
 const double _ribbonTop = 0.22; // ribbon thickness in metres
 const double _anchorY3D = 0.60; // arrow sits just below screen middle
 
-Color _speedColor(double v) =>
-    Color.lerp(_slow, _fast, (v / _vMax).clamp(0.0, 1.0).toDouble())!;
+Color _speedColor(double speed, bool heat) {
+  if (!heat) return Color.lerp(_slow, _fast, (speed / _vMax).clamp(0, 1))!;
+  const indigo = Color(0xff5145ba),
+      cyan = Color(0xff2ee6e0),
+      amber = Color(0xffffad44);
+  return speed < 1.4
+      ? Color.lerp(indigo, cyan, (speed / 1.4).clamp(0, 1))!
+      : Color.lerp(cyan, amber, ((speed - 1.4) / 1.6).clamp(0, 1))!;
+}
+
+double _dot(Offset a, Offset b) => a.dx * b.dx + a.dy * b.dy;
+bool _reverses(Offset a, Offset b) =>
+    _dot(a, b) < -.78 * a.distance * b.distance;
+
+class _Knot {
+  _Knot(this.point, this.index, this.speed);
+  final Offset point;
+  final int index;
+  final double speed;
+}
 
 double _shortest(double a) {
   while (a > math.pi) {
@@ -39,6 +57,14 @@ class _TrailScene extends ChangeNotifier {
   final ribbon = <_RibbonPt>[];
   final sources = <int>[];
   final samples = <Offset>[];
+  final knots = <_Knot>[];
+  final stops = <(int, Offset)>[];
+  int index = -1;
+  double? slowSince;
+  bool markedStop = false, heat = false, splitAfterStop = false;
+  int tail = 0;
+  double roll = 0, travelAlpha = 0;
+  Offset travel = Offset.zero;
   int processed = 0, visible = 0, segment = -1;
   Rect bounds = Rect.zero;
   double px = 0,
@@ -49,7 +75,7 @@ class _TrailScene extends ChangeNotifier {
       panX = 0,
       panY = 0,
       overhead = 0;
-  double? devHeading;
+  double? devHeading, bodyOverlay;
   double arrowOpacity = 0;
   bool showFromStart = false;
   _RibbonPt? head;
@@ -61,6 +87,11 @@ class _TrailScene extends ChangeNotifier {
     segment = -1;
     bounds = Rect.zero;
     ribbon.clear();
+    knots.clear();
+    stops.clear();
+    slowSince = null;
+    markedStop = false;
+    tail = 0;
     sources.clear();
     samples.clear();
     head = null;
@@ -74,14 +105,96 @@ class _TrailScene extends ChangeNotifier {
       final p = Offset(f.point.dx, -f.point.dy);
       bounds = bounds.expandToInclude(Rect.fromPoints(p, p));
       final newSegment = segment != f.segment;
-      if (!newSegment && (p - samples.last).distance < .35) continue;
-      final delta = newSegment ? const Offset(0, 1) : p - samples.last;
-      var n =
-          Offset(-delta.dy, delta.dx) *
-          (_ribbonHalf / math.max(delta.distance, .0001));
-      if (!newSegment && !ribbon.last.start) n = ribbon.last.alignNormal(n);
-      if (!newSegment && ribbon.last.start) {
-        final prev = samples.last;
+      if (newSegment) splitAfterStop = false;
+      if (!newSegment && markedStop && f.speed >= .18) splitAfterStop = true;
+      if (newSegment || f.speed >= .18) {
+        slowSince = null;
+        markedStop = false;
+      }
+      if (f.speed < .18) {
+        slowSince ??= f.seconds;
+        if (!markedStop && f.seconds - slowSince! >= 1.2) {
+          stops.add((i, p));
+          markedStop = true;
+        }
+      }
+      if (newSegment) {
+        knots.clear();
+        segment = f.segment;
+        _append(p, const Offset(0, 1), i, f.speed, true);
+        knots.add(_Knot(p, i, f.speed));
+        tail = ribbon.length;
+        continue;
+      }
+      final last = knots.last;
+      final step = p - last.point;
+      if (step.distance < .35) continue;
+      if (splitAfterStop) {
+        _append(last.point, step, last.index, last.speed, true);
+        knots.clear();
+        knots.add(last);
+        splitAfterStop = false;
+      }
+      final next = _Knot(p, i, f.speed);
+      if (knots.length >= 2) {
+        // Replace the provisional last span once its outgoing tangent is known.
+        ribbon.length = tail;
+        samples.length = tail;
+        sources.length = tail;
+        final b = knots[knots.length - 2], c = last;
+        final a = knots.length > 2
+            ? knots.first.point
+            : b.point - (c.point - b.point);
+        final bc = c.point - b.point;
+        final cusp = _reverses(bc, step);
+        final m0 = _tangent(b.point - a, bc, bc.distance);
+        final m1 = cusp ? bc : _tangent(bc, step, bc.distance);
+        for (var j = 1; j <= 4; j++) {
+          final t = j / 4, u = 1 - t;
+          // Cubic Hermite with centripetal knot spacing, bounded control arms.
+          final pos =
+              b.point * (u * u * (1 + 2 * t)) +
+              c.point * (t * t * (3 - 2 * t)) +
+              m0 * (t * u * u) -
+              m1 * (t * t * u);
+          _append(
+            pos,
+            pos - samples.last,
+            b.index + ((c.index - b.index) * t).ceil(),
+            b.speed + (c.speed - b.speed) * t,
+            false,
+          );
+        }
+        if (cusp) {
+          _append(c.point, step, c.index, c.speed, true);
+          knots.clear();
+          knots.add(c);
+        }
+      }
+      tail = ribbon.length;
+      _append(p, step, i, f.speed, false);
+      knots.add(next);
+      if (knots.length > 3) knots.removeAt(0);
+    }
+  }
+
+  Offset _tangent(Offset left, Offset right, double span) {
+    final a = math.sqrt(left.distance), b = math.sqrt(right.distance);
+    if (a * b < .0001) return Offset.zero;
+    final tangent =
+        (left * (b / a) + right * (a / b)) * (math.sqrt(span) / (a + b));
+    return tangent.distance > span
+        ? tangent * (span / tangent.distance)
+        : tangent;
+  }
+
+  void _append(Offset p, Offset step, int index, double speed, bool start) {
+    var n =
+        Offset(-step.dy, step.dx) *
+        (_ribbonHalf / math.max(.0001, step.distance));
+    if (!start && ribbon.isNotEmpty) {
+      final prev = samples.last;
+      if (ribbon.last.start) {
         ribbon.last = _RibbonPt(
           prev.dx + n.dx,
           prev.dy + n.dy,
@@ -90,24 +203,25 @@ class _TrailScene extends ChangeNotifier {
           ribbon.last.speed,
           true,
         );
+      } else {
+        n = ribbon.last.alignNormal(n);
       }
-      ribbon.add(
-        _RibbonPt(
-          p.dx + n.dx,
-          p.dy + n.dy,
-          p.dx - n.dx,
-          p.dy - n.dy,
-          f.speed,
-          newSegment,
-        ),
-      );
-      samples.add(p);
-      sources.add(i);
-      segment = f.segment;
     }
+    ribbon.add(
+      _RibbonPt(
+        p.dx + n.dx,
+        p.dy + n.dy,
+        p.dx - n.dx,
+        p.dy - n.dy,
+        speed,
+        start,
+      ),
+    );
+    sources.add(index);
+    samples.add(p);
   }
 
-  void seek(int index, double speed) {
+  void seek(int index, double speed, Offset endpoint) {
     var lo = 0, hi = sources.length;
     while (lo < hi) {
       final mid = (lo + hi) ~/ 2;
@@ -120,12 +234,41 @@ class _TrailScene extends ChangeNotifier {
     visible = lo;
     head = null;
     if (lo == 0) return;
-    final d = Offset(px, py) - samples[lo - 1];
+    final d = endpoint - samples[lo - 1];
     if (d.distance < .015) return;
     final n = ribbon[lo - 1].alignNormal(
       Offset(-d.dy, d.dx) * (_ribbonHalf / d.distance),
     );
-    head = _RibbonPt(px + n.dx, py + n.dy, px - n.dx, py - n.dy, speed, false);
+    head = _RibbonPt(
+      endpoint.dx + n.dx,
+      endpoint.dy + n.dy,
+      endpoint.dx - n.dx,
+      endpoint.dy - n.dy,
+      speed,
+      false,
+    );
+  }
+}
+
+// Exact critically damped step; dt is wall time between rendered frames.
+class _Spring {
+  double velocity = 0;
+  double step(
+    double current,
+    double target,
+    double dt,
+    double omega,
+    bool snap,
+  ) {
+    if (snap) {
+      velocity = 0;
+      return target;
+    }
+    final error = current - target,
+        impulse = velocity + omega * error,
+        decay = math.exp(-omega * dt);
+    velocity = (velocity - omega * impulse * dt) * decay;
+    return target + (error + impulse * dt) * decay;
   }
 }
 
@@ -137,6 +280,7 @@ class _Cam {
     required this.ty,
     required this.heading,
     required this.tilt,
+    this.roll = 0,
     required this.ppm,
     required this.anchor,
   }) : _sh = math.sin(heading),
@@ -146,7 +290,8 @@ class _Cam {
        dist = 560 / ppm;
 
   static const double focal = 560, near = 1.0;
-  final double tx, ty, heading, tilt, ppm, dist;
+  final double tx, ty, heading, tilt, roll, ppm, dist;
+  late final cr = math.cos(roll), sr = math.sin(roll);
   final Offset anchor;
   final double _sh, _ch, _sp, _cp;
 
@@ -157,8 +302,10 @@ class _Cam {
     return (a, b * _cp + wz * _sp, b * _sp - wz * _cp + dist);
   }
 
-  Offset _scr(_V3 c) =>
-      Offset(anchor.dx + focal * c.$1 / c.$3, anchor.dy - focal * c.$2 / c.$3);
+  Offset _scr(_V3 c) => Offset(
+    anchor.dx + focal * (cr * c.$1 + sr * c.$2) / c.$3,
+    anchor.dy + focal * (sr * c.$1 - cr * c.$2) / c.$3,
+  );
 
   Offset? project(double wx, double wy, double wz) {
     final c = toCam(wx, wy, wz);
@@ -166,9 +313,11 @@ class _Cam {
   }
 
   Offset groundAt(Offset screen) {
-    final v = anchor.dy - screen.dy;
+    final delta = screen - anchor;
+    final v = sr * delta.dx - cr * delta.dy;
     final forward = v * dist / math.max(focal * _cp - v * _sp, focal * .08);
-    final right = (screen.dx - anchor.dx) * (dist + forward * _sp) / focal;
+    final right =
+        (cr * delta.dx + sr * delta.dy) * (dist + forward * _sp) / focal;
     return Offset(
       tx + right * _ch + forward * _sh,
       ty - right * _sh + forward * _ch,
@@ -221,6 +370,7 @@ class _TrailPainter extends CustomPainter {
       ty: s.py + s.panY,
       heading: s.camHeading,
       tilt: s.tilt,
+      roll: s.roll,
       ppm: s.ppm,
       anchor: anchor,
     );
@@ -236,10 +386,11 @@ class _TrailPainter extends CustomPainter {
     );
 
     _grid(canvas, cam);
-    _startRing(canvas, cam);
     _ribbon(canvas, cam);
+    _startRing(canvas, cam);
     _fromStart(canvas, cam);
     _fog(canvas, size, anchor);
+    _movement(canvas, cam);
     if (s.arrowOpacity > 0 && s.arrowOpacity < 1 && s.devHeading != null) {
       canvas.saveLayer(
         null,
@@ -283,6 +434,22 @@ class _TrailPainter extends CustomPainter {
 
   void _startRing(Canvas c, _Cam cam) {
     final path = Path();
+    final labelAt = cam.project(0, 0, 0);
+    if (labelAt != null) {
+      final text = TextPainter(
+        text: const TextSpan(
+          text: 'Start',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 12,
+            shadows: [Shadow(blurRadius: 4, color: Colors.black)],
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      text.paint(c, labelAt + const Offset(11, 4));
+      text.dispose();
+    }
     for (var i = 0; i <= 40; i++) {
       final a = i / 40 * 2 * math.pi;
       final o = cam.project(math.cos(a) * 1.6, math.sin(a) * 1.6, 0.02);
@@ -303,6 +470,54 @@ class _TrailPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2.2
         ..color = _slow,
+    );
+  }
+
+  void _movement(Canvas c, _Cam cam) {
+    final body = scene.bodyOverlay;
+    if (body != null &&
+        scene.devHeading != null &&
+        _shortest(body - scene.devHeading!).abs() > .22) {
+      final radius = 24 / cam.ppm;
+      final q = cam.project(
+        scene.px + radius * math.sin(body),
+        scene.py + radius * math.cos(body),
+        _ribbonTop + .05,
+      );
+      if (q != null) {
+        c.drawCircle(
+          q,
+          3,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.5
+            ..color = const Color(0xffc4b5fd),
+        );
+      }
+    }
+    final v = scene.travel;
+    if (scene.travelAlpha < .02 || v.distance < .001) return;
+    final d = v / v.distance, side = Offset(-d.dy, d.dx);
+    final tip = Offset(scene.px, scene.py) + d * (38 / cam.ppm),
+        base = tip - d * (9 / cam.ppm);
+    final shape = <Offset>[];
+    for (final p in [
+      base + side * (6 / cam.ppm),
+      tip,
+      base - side * (6 / cam.ppm),
+    ]) {
+      final q = cam.project(p.dx, p.dy, _ribbonTop + .08);
+      if (q == null) return;
+      shape.add(q);
+    }
+    c.drawPath(
+      Path()..addPolygon(shape, false),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..strokeWidth = 2.5
+        ..color = Color.fromRGBO(150, 251, 255, scene.travelAlpha),
     );
   }
 
@@ -328,85 +543,169 @@ class _TrailPainter extends CustomPainter {
     if (n < 2) return;
     _RibbonPt at(int i) => i < count ? r[i] : head!;
 
-    final topPos = <Offset>[], topCol = <Color>[], sidePos = <Offset>[];
-    final leftRim = Path(), rightRim = Path();
-    var prevOk = false;
-    Offset? pLt, pRt, pLb, pRb;
-
+    final vertices = <Offset>[], colors = <Color>[], shadows = <Offset>[];
+    final highlight = Path();
+    var recent = 0.0, firstRecent = n - 1;
+    for (var i = n - 1; i > 0 && recent < 1; i--) {
+      if (at(i).start) break;
+      recent +=
+          (Offset(at(i).lx + at(i).rx, at(i).ly + at(i).ry) -
+                  Offset(
+                    at(i - 1).lx + at(i - 1).rx,
+                    at(i - 1).ly + at(i - 1).ry,
+                  ))
+              .distance *
+          .5;
+      firstRecent = i - 1;
+    }
+    final radius = 2 * cam.anchor.distance / cam.ppm + 150;
+    Offset? pl, pr, bl, br;
+    Color previousTint = _slow;
+    double lastX = 0, lastY = 0;
+    final caps = <(Offset, double, Color, int)>[];
     for (var i = 0; i < n; i++) {
       final p = at(i);
-      final dx = p.lx - cam.tx, dy = p.ly - cam.ty;
-      Offset? lt, rt, lb, rb;
-      if (dx * dx + dy * dy <
-          math.pow(2 * cam.anchor.distance / cam.ppm + 150, 2)) {
-        // Cull in world units, expanding the visible radius for the overview.
-        final widthScale = math.max(1.0, 1.5 / (cam.ppm * _ribbonHalf));
-        final padX = (p.lx - p.rx) * (widthScale - 1) * .5;
-        final padY = (p.ly - p.ry) * (widthScale - 1) * .5;
-        lt = cam.project(p.lx + padX, p.ly + padY, _ribbonTop);
-        rt = cam.project(p.rx - padX, p.ry - padY, _ribbonTop);
-        lb = cam.project(p.lx + padX, p.ly + padY, 0);
-        rb = cam.project(p.rx - padX, p.ry - padY, 0);
+      if ((p.lx - cam.tx).abs() > radius || (p.ly - cam.ty).abs() > radius) {
+        pl = pr = bl = br = null;
+        continue;
+      }
+      final width = math.max(1.0, 1.5 / (cam.ppm * _ribbonHalf));
+      final x = (p.lx + p.rx) * .5, y = (p.ly + p.ry) * .5;
+      // At overview scale many spline samples land inside the same pixel.
+      if (pl != null &&
+          !p.start &&
+          i + 1 < firstRecent &&
+          !at(i + 1).start &&
+          (x - lastX).abs() * cam.ppm < 1 &&
+          (y - lastY).abs() * cam.ppm < 1) {
+        continue;
+      }
+      lastX = x;
+      lastY = y;
+      final nx = (p.lx - x) * width, ny = (p.ly - y) * width;
+      final l = cam.project(x + nx, y + ny, _ribbonTop),
+          r = cam.project(x - nx, y - ny, _ribbonTop);
+      final a = cam.project(x + nx, y + ny, 0),
+          b = cam.project(x - nx, y - ny, 0);
+      final tint = Color.lerp(
+        _speedColor(p.speed, scene.heat),
+        _bgBottom,
+        ((n - i) / 450).clamp(0, .2),
+      )!;
+      if (p.start && l != null && r != null) {
+        caps.add(((l + r) * .5, (l - r).distance * .5, tint, vertices.length));
       }
       if (!p.start &&
-          lt != null &&
-          rt != null &&
-          lb != null &&
-          rb != null &&
-          pLt != null &&
-          pRt != null &&
-          pLb != null &&
-          pRb != null) {
-        final age = (n - 1 - i).clamp(0, 160) / 160;
-        final c0 = Color.lerp(
-          _speedColor(at(i - 1).speed),
-          _bgBottom,
-          age * .22,
-        )!;
-        final c1 = Color.lerp(_speedColor(p.speed), _bgBottom, age * .22)!;
-        topPos.addAll([pLt, pRt, lt, pRt, rt, lt]);
-        topCol.addAll([c0, c0, c1, c0, c1, c1]);
-        sidePos.addAll([
-          pLt, lt, lb, pLt, lb, pLb, // left wall
-          pRt, rt, rb, pRt, rb, pRb, // right wall
+          pl != null &&
+          pr != null &&
+          bl != null &&
+          br != null &&
+          l != null &&
+          r != null &&
+          a != null &&
+          b != null) {
+        shadows.addAll([bl, br, a, br, b, a]);
+        // Walls, surface and rim of each new pass cover the earlier pass together.
+        vertices.addAll([
+          pl,
+          l,
+          a,
+          pl,
+          a,
+          bl,
+          pr,
+          r,
+          b,
+          pr,
+          b,
+          br,
+          pl,
+          pr,
+          l,
+          pr,
+          r,
+          l,
         ]);
-        if (!prevOk) {
-          leftRim.moveTo(pLt.dx, pLt.dy);
-          rightRim.moveTo(pRt.dx, pRt.dy);
+        colors.addAll([
+          ...List.filled(12, _navy),
+          previousTint,
+          previousTint,
+          tint,
+          previousTint,
+          tint,
+          tint,
+        ]);
+        final le = Offset.lerp(l, r, .065)!, pe = Offset.lerp(pl, pr, .065)!;
+        vertices.addAll([pl, pe, l, pe, le, l]);
+        colors.addAll(List.filled(6, Color.lerp(tint, Colors.white, .3)!));
+        if (i > firstRecent) {
+          final m = (pl + pr) * .5, end = (l + r) * .5;
+          highlight.moveTo(m.dx, m.dy);
+          highlight.lineTo(end.dx, end.dy);
         }
-        leftRim.lineTo(lt.dx, lt.dy);
-        rightRim.lineTo(rt.dx, rt.dy);
-        prevOk = true;
-      } else {
-        prevOk = false;
       }
-      pLt = lt;
-      pRt = rt;
-      pLb = lb;
-      pRb = rb;
+      pl = l;
+      pr = r;
+      bl = a;
+      br = b;
+      previousTint = tint;
+    }
+    if (shadows.isNotEmpty && scene.overhead < .98) {
+      canvas.save();
+      canvas.translate(2, 3);
+      final mesh = ui.Vertices(ui.VertexMode.triangles, shadows);
+      canvas.drawVertices(
+        mesh,
+        BlendMode.srcOver,
+        Paint()
+          ..color = Colors.black38
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2),
+      );
+      mesh.dispose();
+      canvas.restore();
+    }
+    var from = 0;
+    void drawTo(int end) {
+      if (end <= from) return;
+      final mesh = ui.Vertices(
+        ui.VertexMode.triangles,
+        vertices.sublist(from, end),
+        colors: colors.sublist(from, end),
+      );
+      canvas.drawVertices(mesh, BlendMode.dst, Paint());
+      mesh.dispose();
+      from = end;
     }
 
-    if (sidePos.isNotEmpty) {
-      final v = ui.Vertices(
-        ui.VertexMode.triangles,
-        sidePos,
-        colors: List.filled(sidePos.length, _navy),
+    for (final cap in caps) {
+      drawTo(cap.$4);
+      canvas.drawOval(
+        Rect.fromCenter(
+          center: cap.$1,
+          width: cap.$2 * 2,
+          height: cap.$2 * 2 * math.cos(cam.tilt),
+        ),
+        Paint()..color = cap.$3,
       );
-      canvas.drawVertices(v, BlendMode.dst, Paint());
-      v.dispose();
     }
-    if (topPos.isNotEmpty) {
-      final v = ui.Vertices(ui.VertexMode.triangles, topPos, colors: topCol);
-      canvas.drawVertices(v, BlendMode.dst, Paint());
-      v.dispose();
+    drawTo(vertices.length);
+    canvas.drawPath(
+      highlight,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.5
+        ..strokeCap = StrokeCap.round
+        ..color = const Color(0xffb8faff),
+    );
+    if (scene.heat) {
+      for (final stop in scene.stops) {
+        if (stop.$1 > scene.index) break;
+        final q = cam.project(stop.$2.dx, stop.$2.dy, _ribbonTop + .02);
+        if (q != null) {
+          canvas.drawCircle(q, 3.5, Paint()..color = _speedColor(0, true));
+        }
+      }
     }
-    final rim = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.3
-      ..strokeJoin = StrokeJoin.round
-      ..color = const Color(0x77FFFFFF);
-    canvas.drawPath(leftRim, rim);
-    canvas.drawPath(rightRim, rim);
   }
 
   void _fog(Canvas c, Size size, Offset anchor) {
@@ -457,7 +756,7 @@ class _TrailPainter extends CustomPainter {
     if (sh.length == 4) {
       final path = Path()..addPolygon(sh, true);
       canvas.drawPath(
-        path,
+        path.shift(const Offset(2, 3)),
         Paint()
           ..color = const Color(0x88000000)
           ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6),
@@ -508,13 +807,14 @@ class _TrailView extends StatefulWidget {
     required this.chord,
     required this.fitRequest,
     required this.legend,
+    required this.heatmap,
     required this.body,
     required this.review,
   });
   final List<_Fix> fixes;
   final int index, fitRequest;
   final ValueNotifier<double?> liveHeading;
-  final bool live, chord, legend, body, review;
+  final bool live, chord, legend, heatmap, body, review;
   @override
   State<_TrailView> createState() => _TrailViewState();
 }
@@ -526,6 +826,7 @@ class _TrailViewState extends State<_TrailView>
   var overhead = false, explore = false, fit = false, reduced = false;
   double mode = 0, zoom = 14, hold = 0, autoZoom = 14;
   Offset center = Offset.zero, grabbed = Offset.zero;
+  final cx = _Spring(), cy = _Spring(), yaw = _Spring(), altitude = _Spring();
   double gestureZoom = 14;
   int lastBendSample = -1;
   Duration? last;
@@ -570,6 +871,7 @@ class _TrailViewState extends State<_TrailView>
     ty: center.dy,
     heading: scene.camHeading,
     tilt: scene.tilt,
+    roll: scene.roll,
     ppm: scene.ppm,
     anchor: Offset(
       viewport.width / 2,
@@ -587,6 +889,23 @@ class _TrailViewState extends State<_TrailView>
         : math.min(widget.index, widget.fixes.length - 1);
     final f = i >= 0 ? widget.fixes[i] : _origin;
     final point = Offset(f.point.dx, -f.point.dy);
+    scene.heat = widget.heatmap;
+    scene.bodyOverlay = widget.body ? null : f.heading;
+    scene.index = i;
+    int earlier = i;
+    while (earlier > 0 &&
+        widget.fixes[earlier - 1].segment == f.segment &&
+        f.seconds - widget.fixes[earlier].seconds < .4) {
+      earlier--;
+    }
+    final delta = i < 0 ? Offset.zero : f.point - widget.fixes[earlier].point;
+    final elapsed = i < 0 ? 0.0 : f.seconds - widget.fixes[earlier].seconds;
+    final moving =
+        elapsed >= .22 && delta.distance / elapsed >= .23 && f.speed >= .18;
+    if (moving) scene.travel = Offset(delta.dx, -delta.dy);
+    final alpha = moving ? 1.0 : 0.0;
+    scene.travelAlpha +=
+        (alpha - scene.travelAlpha) * (reduced ? 1 : 1 - math.exp(-dt * 10));
     final heading = widget.live
         ? widget.liveHeading.value
         : (widget.body ? f.heading : f.phone);
@@ -617,10 +936,26 @@ class _TrailViewState extends State<_TrailView>
     var rotating = false;
     if (!overhead && !explore && heading != null) {
       final turn = _shortest(heading - scene.camHeading);
-      if (turn.abs() > .025) {
-        scene.camHeading += turn * k;
+      if (turn.abs() > .02 || yaw.velocity.abs() > .008) {
+        scene.camHeading = yaw.step(
+          scene.camHeading,
+          scene.camHeading + turn,
+          dt,
+          12,
+          reduced,
+        );
         rotating = true;
       }
+    } else {
+      yaw.velocity = 0;
+    }
+    final bank = !reduced && !overhead && !explore && moving
+        ? (yaw.velocity * .025).clamp(-.047, .047)
+        : 0.0;
+    scene.roll += (bank - scene.roll) * (reduced ? 1 : 1 - math.exp(-dt * 7));
+    scene.tilt += scene.roll.abs() * .6;
+    if (scene.overhead == 1 || reduced) {
+      scene.roll = 0;
     }
     var targetCenter = center;
     var targetZoom = zoom;
@@ -646,9 +981,12 @@ class _TrailViewState extends State<_TrailView>
         lastBendSample = n;
         final a = scene.samples[n - 1] - scene.samples[n - 5],
             b = scene.samples[n - 5] - scene.samples[n - 9];
-        if (scene.ribbon.skip(n - 8).take(8).every((p) => !p.start) &&
-            a.distance > .8 &&
-            b.distance > .8 &&
+        if (List.generate(
+              8,
+              (j) => n - 1 - j,
+            ).every((j) => !scene.ribbon[j].start) &&
+            a.distance > .2 &&
+            b.distance > .2 &&
             (a.dx * b.dx + a.dy * b.dy) / (a.distance * b.distance) < .75) {
           // Fit the two legs against the unobstructed map, excluding the HUD.
           final anchor = Offset(viewport.width * .5, viewport.height * .6);
@@ -691,17 +1029,22 @@ class _TrailViewState extends State<_TrailView>
       }
       hold = math.max(0, hold - dt);
       if (hold <= 0) autoZoom = 14;
-      targetZoom = autoZoom;
+      final speedZoom = (15 - f.speed.clamp(0, 3) * 1.25).clamp(10.0, 14.0);
+      targetZoom = overhead ? zoom : math.min(autoZoom, speedZoom);
     }
-    center = Offset.lerp(center, targetCenter, k)!;
-    scene.ppm +=
-        (targetZoom - scene.ppm) * (reduced ? 1 : 1 - math.exp(-dt * 4));
+    center = Offset(
+      cx.step(center.dx, targetCenter.dx, dt, 12, reduced || explore),
+      cy.step(center.dy, targetCenter.dy, dt, 12, reduced || explore),
+    );
+    scene.ppm = altitude.step(scene.ppm, targetZoom, dt, 5, reduced || explore);
     scene.panX = center.dx - marker.dx;
     scene.panY = center.dy - marker.dy;
     scene.showFromStart = widget.chord;
-    scene.seek(i, f.speed);
+    scene.seek(i, f.speed, point);
     scene.notify();
     if (!rotating &&
+        (scene.roll - bank).abs() < .001 &&
+        (scene.travelAlpha - alpha).abs() < .01 &&
         oldMode == mode &&
         (heading == null || scene.arrowOpacity >= 1) &&
         (point - marker).distance < .008 &&
@@ -783,19 +1126,60 @@ class _TrailViewState extends State<_TrailView>
                 icon: const Icon(Icons.my_location),
               ),
             ),
-          if (widget.legend)
-            const Positioned(
-              left: 12,
-              bottom: 8,
-              child: Chip(
-                label: Text('Light blue · slower     Cobalt · faster'),
-              ),
-            ),
-          if (widget.review)
+          if (widget.live || widget.review || widget.fixes.isNotEmpty)
             Positioned(
+              left: 12,
               right: 12,
               bottom: 8,
-              child: Text(widget.body ? 'Body facing' : 'Phone pointing'),
+              child: IgnorePointer(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (widget.legend)
+                      Chip(
+                        label: Text(
+                          widget.heatmap
+                              ? 'Indigo 0   ·   Cyan 5   ·   Amber 11 km/h'
+                              : 'Light blue · slower     Cobalt · faster',
+                        ),
+                      ),
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: _bgTop.withAlpha(220),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        child: DefaultTextStyle(
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.white,
+                          ),
+                          child: Wrap(
+                            spacing: 12,
+                            runSpacing: 2,
+                            children: [
+                              Text(
+                                widget.body
+                                    ? 'Arrow · body facing'
+                                    : 'Arrow · phone pointing',
+                              ),
+                              const Text(
+                                'Chevron · travel direction',
+                                style: TextStyle(color: Color(0xff91fff4)),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
         ],
       );

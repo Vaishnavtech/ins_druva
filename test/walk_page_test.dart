@@ -27,6 +27,8 @@ void main() {
       await tester.tap(find.text('Start walk'));
       await tester.pump();
 
+      expect(find.text('Arrow · phone pointing'), findsOneWidget);
+      expect(find.text('Chevron · travel direction'), findsOneWidget);
       // A signed north velocity reverses abruptly. Neither the phone nor the
       // walker's estimated facing changes, including after body-arrow warm-up.
       for (var i = 0; i <= 320; i++) {
@@ -37,7 +39,7 @@ void main() {
             0,
             0.0,
             i <= 160 ? 1.0 : -1.0,
-            0.0,
+            1.57, // Body facing east while phone remains pointed north.
             0.0,
           ]),
           (_) {},
@@ -53,6 +55,50 @@ void main() {
       expect(find.text('3.6 km/h'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'A recovered sensor gap is measured once across warm-up packets',
+    (tester) async {
+      const channel = MethodChannel('druva/walk');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.pumpWidget(const DruvaApp());
+      await tester.tap(find.text('Start walk'));
+      await tester.pump();
+      Future<void> send(int milliseconds, int epoch, double? velocity) async {
+        await messenger.handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeSuccessEnvelope([
+            milliseconds * 1000000,
+            epoch,
+            velocity,
+            velocity == null ? null : 0.0,
+            null,
+            0.0,
+          ]),
+          (_) {},
+        );
+      }
+
+      await send(1000, 0, 1);
+      await send(1100, 0, 1);
+      await send(4200, 1, null);
+      await send(4400, 1, null);
+      await send(5100, 1, 1);
+      await send(5200, 1, 1);
+      await tester.pump();
+      await tester.tap(find.text('Finish'));
+      await tester.pump();
+      expect(
+        find.text('Motion tracking interrupted for 4.0 s.'),
+        findsOneWidget,
+      );
+      expect(find.text('0 m'), findsNWidgets(2));
+      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -86,11 +132,19 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('40 Hz').first);
       await tester.pump();
+      await tester.tap(find.text('Pace heatmap'));
+      await tester.tap(find.text('Record sensor trace'));
       await tester.tap(find.text('Save settings'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Start walk'));
       await tester.pump();
-      expect(starts.single, {'pathHz': 40, 'headingHz': 0});
+      final traceId = starts.single['captureId'];
+      expect(traceId, isA<int>());
+      expect(starts.single, {
+        'pathHz': 40,
+        'headingHz': 10,
+        'captureId': traceId,
+      });
       await messenger.handlePlatformMessage(
         motion.name,
         codec.encodeSuccessEnvelope([1, 0, null, null, null, 1.57]),
@@ -98,6 +152,9 @@ void main() {
       );
       await tester.pump();
       expect(find.text('0 m'), findsNWidgets(2));
+      await tester.tap(find.text('Speed'));
+      await tester.pump();
+      expect(find.textContaining('Amber 11 km/h'), findsOneWidget);
       await tester.tap(find.text('Overhead'));
       await tester.pump(const Duration(seconds: 1));
       await tester.tap(find.text('3D Trail'));
@@ -111,6 +168,7 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('Resume'));
       await tester.pump();
+      expect(starts.last['captureId'], traceId);
       for (var i = 0; i < 6; i++) {
         await sample(30000000000 + 100000000 * i, -2);
       }
@@ -121,6 +179,7 @@ void main() {
       await tester.tap(find.text('Finish'));
       await tester.pump();
       expect(find.text('Walk summary'), findsOneWidget);
+      expect(find.textContaining('Motion tracking interrupted'), findsNothing);
       expect(find.byType(Slider), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());

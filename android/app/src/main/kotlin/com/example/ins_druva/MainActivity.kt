@@ -19,10 +19,12 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
         val messenger = engine.dartExecutor.binaryMessenger
         MethodChannel(messenger, "druva/info").setMethodCallHandler { call, result ->
             val prefs = getSharedPreferences("ins_instruments", Context.MODE_PRIVATE)
-            if (call.method == "walkRates") result.success(listOf(prefs.getInt("walkPathHz",10),prefs.getInt("walkBodyHz",0)))
+            if (call.method == "walkRates") result.success(listOf(prefs.getInt("walkPathHz",10),prefs.getInt("walkBodyHz",10),prefs.getInt("walkFollowBody",0),prefs.getInt("walkHeatmap",0)))
             else if (call.method == "saveWalkRates") {
                 val rates=call.arguments as List<*>
-                prefs.edit().putInt("walkPathHz",rates[0] as Int).putInt("walkBodyHz",rates[1] as Int).apply()
+                prefs.edit().putInt("walkPathHz",rates[0] as Int).putInt("walkBodyHz",rates[1] as Int)
+                    .putInt("walkFollowBody", rates.getOrNull(2) as? Int ?: 0)
+                    .putInt("walkHeatmap", rates.getOrNull(3) as? Int ?: 0).apply()
                 result.success(null)
             }
             else if (call.method == "peak") result.success(prefs.getFloat("peak", 0f).toDouble())

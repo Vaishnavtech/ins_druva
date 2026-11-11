@@ -72,14 +72,16 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
   final bearing = ValueNotifier<double?>(null);
   var phase = _Phase.ready;
   var chord = false, speedColors = false, details = false;
-  int pathHz = 10, headingHz = 0, fitRequest = 0, sceneId = 0;
-  bool bodyMode = false;
+  int pathHz = 10, headingHz = 10, fitRequest = 0, sceneId = 0;
+  bool recordThisWalk = false;
+  bool bodyMode = false, followBody = false, heatmap = false, capture = false;
   double movingTime = 0;
   bool bodyReady = false;
   double? phoneHeading, bodyHeading;
   int lastHud = 0;
   var generation = 0, segment = 0, index = 0;
-  int? timestamp, epoch;
+  int? timestamp, epoch, interruptedAt, lastPacketNs;
+  int missingNs = 0;
   double totalTime = 0;
 
   String? error;
@@ -104,6 +106,8 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
             setState(() {
               pathHz = rates[0];
               headingHz = rates[1];
+              followBody = rates.length > 2 && rates[2] == 1;
+              heatmap = rates.length > 3 && rates[3] == 1;
             });
           }
         })
@@ -148,15 +152,20 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
       started = DateTime.now();
       sceneId++;
       chord = false;
-      bodyMode = headingHz > 0;
+      recordThisWalk = capture;
+      capture = false;
+      bodyMode = followBody && headingHz > 0;
       details = false;
       totalTime = 0;
+      missingNs = 0;
       segment = 0;
     }
     final id = ++generation;
     setState(() {
       phase = _Phase.walking;
       timestamp = null;
+      interruptedAt = null;
+      lastPacketNs = null;
       epoch = null;
       movingTime = 0;
       bodyReady = false;
@@ -169,14 +178,24 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
     });
     clock.start();
     stream = channel
-        .receiveBroadcastStream({'pathHz': pathHz, 'headingHz': headingHz})
+        .receiveBroadcastStream({
+          'pathHz': pathHz,
+          'headingHz': headingHz,
+          if (recordThisWalk) 'captureId': started.millisecondsSinceEpoch,
+        })
         .listen(
           (dynamic event) {
             if (!mounted || id != generation) return;
+            if (event is Map && event['traceWarning'] is String) {
+              setState(() => error = event['traceWarning'] as String);
+              return;
+            }
             final e = event as List;
             final t = e[0] as int;
             final sourceEpoch = e[1] as int;
+            lastPacketNs = t;
             if (epoch != sourceEpoch) {
+              interruptedAt ??= timestamp;
               timestamp = null;
               if (epoch != null) segment++;
               epoch = sourceEpoch;
@@ -189,13 +208,15 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                 ? (bodyReady ? bodyHeading : null)
                 : phoneHeading;
             if (e[2] == null) return;
-            final same =
-                timestamp != null &&
-                epoch == e[1] &&
-                t > timestamp! &&
-                t - timestamp! <= 300000000;
+            final previousOutput = timestamp ?? interruptedAt;
+            if (previousOutput != null && t <= previousOutput) return;
+            final same = timestamp != null && t - timestamp! <= 300000000;
             final dt = same ? (t - timestamp!) / 1e9 : 0.0;
+            if (!same && previousOutput != null) {
+              missingNs += t - previousOutput;
+            }
             if (!same && timestamp != null) segment++;
+            interruptedAt = null;
             timestamp = t;
             epoch = e[1] as int;
             final velocity = Offset(e[2] as double, -(e[3] as double));
@@ -208,7 +229,9 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
             fixes.add(
               _Fix(
                 point,
-                same ? previous.seconds + dt : clock.elapsedMilliseconds / 1000,
+                previousOutput == null
+                    ? clock.elapsedMilliseconds / 1000
+                    : previous.seconds + (t - previousOutput) / 1e9,
                 velocity.distance,
                 bodyReady ? bodyHeading : null,
                 previous.distance + velocity.distance * dt,
@@ -223,6 +246,12 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
           },
           onError: (Object e) {
             if (id == generation && mounted) {
+              if (e is PlatformException &&
+                  e.code == 'walk' &&
+                  e.details is int) {
+                missingNs += math.max(0, e.details as int);
+                interruptedAt = null;
+              }
               _pause();
               setState(
                 () => error = e is PlatformException
@@ -238,6 +267,11 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
   }
 
   void _pause() {
+    // The user can finish during model warm-up following an observed interruption.
+    if (interruptedAt != null && lastPacketNs != null) {
+      missingNs += math.max(0, lastPacketNs! - interruptedAt!);
+      interruptedAt = null;
+    }
     generation++;
     clock.stop();
     unawaited(stream?.cancel());
@@ -272,6 +306,8 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
       await temp.writeAsString(
         jsonEncode({
           'duration': totalTime,
+          if (missingNs > 0) 'missingNs': missingNs,
+          if (recordThisWalk) 'traceId': started.millisecondsSinceEpoch,
           'headingMode': bodyMode ? 'body' : 'phone',
           'pathHz': pathHz,
           'headingHz': headingHz,
@@ -304,6 +340,7 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
         sceneId++;
         bodyMode = data['headingMode'] != 'phone';
         totalTime = (data['duration'] as num).toDouble();
+        missingNs = (data['missingNs'] as int?) ?? 0;
         index = rows.length - 1;
         phase = _Phase.summary;
         details = true;
@@ -323,8 +360,10 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
 
   Future<void> _settings() async {
     var path = pathHz, heading = headingHz;
+    var body = followBody, pace = heatmap, record = capture;
     final apply = await showModalBottomSheet<bool>(
       context: context,
+      isScrollControlled: true,
       builder: (sheet) => StatefulBuilder(
         builder: (context, update) => SafeArea(
           child: SingleChildScrollView(
@@ -352,7 +391,7 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                   ],
                 ),
                 const SizedBox(height: 12),
-                const Text('Body-facing updates · LSTM'),
+                const Text('Body facing and turn assistance · LSTM'),
                 Wrap(
                   spacing: 8,
                   children: [
@@ -364,10 +403,28 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                       ),
                   ],
                 ),
-                Text(
-                  heading == 0
-                      ? 'Handheld · arrow points where you aim the phone.'
-                      : 'Body facing · arrow appears after sustained walking.',
+                SwitchListTile(
+                  title: const Text('Follow body facing'),
+                  subtitle: const Text(
+                    'Changes the arrow and camera direction.',
+                  ),
+                  value: body && heading != 0,
+                  onChanged: heading == 0
+                      ? null
+                      : (v) => update(() => body = v),
+                ),
+                SwitchListTile(
+                  title: const Text('Pace heatmap'),
+                  value: pace,
+                  onChanged: (v) => update(() => pace = v),
+                ),
+                SwitchListTile(
+                  title: const Text('Record sensor trace'),
+                  subtitle: const Text(
+                    'Save local samples for the next walk only.',
+                  ),
+                  value: record,
+                  onChanged: (v) => update(() => record = v),
                 ),
                 const SizedBox(height: 16),
                 FilledButton(
@@ -384,11 +441,17 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
       setState(() {
         pathHz = path;
         headingHz = heading;
+        followBody = body && heading != 0;
+        heatmap = pace;
+        capture = record;
       });
       try {
-        await const MethodChannel(
-          'druva/info',
-        ).invokeMethod('saveWalkRates', [path, heading]);
+        await const MethodChannel('druva/info').invokeMethod('saveWalkRates', [
+          path,
+          heading,
+          followBody ? 1 : 0,
+          heatmap ? 1 : 0,
+        ]);
       } on MissingPluginException {
         return;
       }
@@ -511,6 +574,10 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                         details ? Icons.expand_less : Icons.expand_more,
                       ),
                       label: Text(details ? 'Hide insights' : 'Walk insights'),
+                    ),
+                  if (summary && missingNs > 0)
+                    Text(
+                      'Motion tracking interrupted for ${(missingNs / 1e9).toStringAsFixed(1)} s.',
                     ),
                   if (details && fixes.isNotEmpty && !ready) _insights(summary),
                   if (ready)
@@ -692,6 +759,7 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                     chord: chord,
                     fitRequest: fitRequest,
                     legend: speedColors,
+                    heatmap: heatmap,
                     body: bodyMode,
                     review: summary,
                   ),
