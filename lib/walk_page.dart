@@ -6,6 +6,8 @@ import 'package:flutter/scheduler.dart';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'indoor_page.dart';
+import 'map_camera.dart';
 
 part 'trail_view.dart';
 
@@ -612,6 +614,18 @@ class _WalkPageState extends State<WalkPage> with TickerProviderStateMixin {
                             ),
                           ),
                         ),
+                      if (ready) ...[
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: () => Navigator.of(context).push<void>(
+                              MaterialPageRoute(builder: (_) => const IndoorPage()),
+                            ),
+                            icon: const Icon(Icons.near_me_outlined, size: 18),
+                            label: const Text('Indoor navigation', textAlign: TextAlign.center),
+                          ),
+                        ),
+                      ],
                       if (!ready && !summary) ...[
                         const SizedBox(width: 10),
                         OutlinedButton(

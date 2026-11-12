@@ -25,7 +25,8 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
         val options = arguments as? Map<*, *>
         val pathHz = (options?.get("pathHz") as? Int)?.takeIf { it in listOf(10,20,40) } ?: 10
         val headingHz = (options?.get("headingHz") as? Int)?.takeIf { it in listOf(0,10,20,40) } ?: 10
-        val session = Session(events, pathHz, headingHz, (options?.get("captureId") as? Number)?.toLong())
+        val session = Session(events, pathHz, headingHz, (options?.get("captureId") as? Number)?.toLong(),
+            options?.get("indoor") == true)
         active = session
         try {
             val service = Intent(context, WalkService::class.java)
@@ -43,8 +44,9 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
         context.stopService(Intent(context, WalkService::class.java))
     }
 
-    private data class Sample(val t: Long, val v: FloatArray)
-    private inner class Session(val events: EventChannel.EventSink, val pathHz: Int, val headingHz: Int, val captureId: Long?) : SensorEventListener {
+    private data class Sample(val t: Long, val v: FloatArray, val compassUsable: Boolean = false)
+    private inner class Session(val events: EventChannel.EventSink, val pathHz: Int, val headingHz: Int,
+        val captureId: Long?, val indoor: Boolean) : SensorEventListener {
         val thread = HandlerThread("Walk sensors").apply { start() }
         val worker = Handler(thread.looper)
         val models = WalkModels(context, pathHz, headingHz)
@@ -86,6 +88,7 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
         var next = 0L
         var lastBearingPacket = 0L
         var phoneAngle: Double? = null
+        var phoneAngleNs: Long? = null
         var epoch = 0
         var lastOutput = 0L
         var lastVelocityNs: Long? = null
@@ -160,12 +163,18 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
                     if (gap <= 0) return
                     if (gap > 150_000_000L || q.size > 200) {
                         queues.forEach { it.clear() }; models.reset(); motion.reset(); next = 0; epoch++
+                        phoneAngleNs = null
                     }
                 }
                 val values = if (axis == 2) FloatArray(4).also {
                     SensorManager.getQuaternionFromVector(it, event.values)
                 } else event.values.copyOf(3)
-                q.add(Sample(event.timestamp, values))
+                val magnetic = rotation?.type == Sensor.TYPE_ROTATION_VECTOR
+                val errorRad = if (axis == 2 && magnetic) event.values.getOrNull(4) else null
+                val compassUsable = axis == 2 && magnetic &&
+                    event.accuracy >= SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM &&
+                    (errorRad == null || errorRad < 0 || errorRad <= Math.toRadians(25.0))
+                q.add(Sample(event.timestamp, values, compassUsable))
                 if (queues.any { it.size < 2 }) return
                 if (next == 0L) next = queues.maxOf { it.first.t }
                 while (queues.all { it.last.t >= next }) {
@@ -179,7 +188,10 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
                     // The second matrix column is the phone top edge in world coordinates.
                     val east = matrix[1].toDouble()
                     val north = matrix[4].toDouble()
-                    if (east*east + north*north > 0.04) phoneAngle = kotlin.math.atan2(east,north)
+                    if (east*east + north*north > 0.04) {
+                        phoneAngle = kotlin.math.atan2(east,north)
+                        phoneAngleNs = next
+                    }
                     val output = models.add(features)
                     motion.observe(next, features)
                     val rawX = output?.get(0)
@@ -190,8 +202,12 @@ internal class WalkStream(private val context: Context) : EventChannel.StreamHan
                     }
                     trace?.let { writer -> captureIo { writer.appendLine("$next,$epoch,${features.joinToString(",")},${output?.get(0) ?: ""},${output?.get(1) ?: ""},${phoneAngle ?: ""},${models.bodyAngle ?: ""},${rawX ?: ""},${rawY ?: ""}") } }
                     if (output != null || next - lastBearingPacket >= 25_000_000L) {
-                        val packet = listOf(next, epoch, output?.get(0)?.toDouble(), output?.get(1)?.toDouble(),
+                        val fix = listOf(next, epoch, output?.get(0)?.toDouble(), output?.get(1)?.toDouble(),
                             models.bodyAngle, phoneAngle)
+                        // Keep free-walk packets unchanged. Indoor guidance must distinguish a
+                        // magnetic reference from arbitrary game-vector yaw and a held phone angle.
+                        val packet = if (indoor) fix + listOf(magnetic,
+                            queues[2].first.compassUsable, phoneAngleNs) else fix
                         if (output != null) lastOutput = SystemClock.elapsedRealtime()
                         lastBearingPacket = next
                         ui.post { if (active === this && !stopped) events.success(packet) }

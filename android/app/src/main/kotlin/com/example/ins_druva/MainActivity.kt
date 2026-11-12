@@ -1,6 +1,7 @@
 package com.insdruva.app
 
 import android.content.Context
+import android.content.Intent
 import android.hardware.*
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -8,6 +9,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.StreamHandler {
+    private lateinit var indoorFiles: IndoorFiles
     private lateinit var walk: WalkStream
     private lateinit var manager: SensorManager
     private val types = listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_MAGNETIC_FIELD)
@@ -17,6 +19,8 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
         super.configureFlutterEngine(engine)
         manager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val messenger = engine.dartExecutor.binaryMessenger
+        indoorFiles = IndoorFiles(this)
+        MethodChannel(messenger, "druva/indoorFiles").setMethodCallHandler(indoorFiles)
         MethodChannel(messenger, "druva/info").setMethodCallHandler { call, result ->
             val prefs = getSharedPreferences("ins_instruments", Context.MODE_PRIVATE)
             if (call.method == "walkRates") result.success(listOf(prefs.getInt("walkPathHz",10),prefs.getInt("walkBodyHz",10),prefs.getInt("walkFollowBody",0),prefs.getInt("walkHeatmap",0)))
@@ -73,7 +77,14 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
             event.values[1].toDouble(), event.values[2].toDouble(), event.accuracy))
     }
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    @Deprecated("Bridges the platform document picker")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (::indoorFiles.isInitialized && indoorFiles.onResult(requestCode, resultCode, data)) return
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onDestroy() {
+        if (::indoorFiles.isInitialized) indoorFiles.close()
         onCancel(null)
         if (::walk.isInitialized) walk.onCancel(null)
         super.onDestroy()

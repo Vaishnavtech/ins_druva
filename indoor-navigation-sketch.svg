@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="560" viewBox="0 0 360 560" role="img" aria-labelledby="title desc">
+  <title id="title">Druva indoor navigation</title>
+  <desc id="desc">A phone screen showing a route around a planter, then right through the Lecture Room doorway. Voice is off and haptics are on.</desc>
+  <style>
+    text { font-family: system-ui, sans-serif; fill: #183b33 }
+    .small { font-size: 13px }
+    .bold { font-weight: 700 }
+  </style>
+  <rect x="1" y="1" width="358" height="558" rx="24" fill="#fafcf8" stroke="#bccdc3"/>
+  <text x="22" y="36" font-size="20" class="bold">Courtyard Pavilion</text>
+  <text x="22" y="58" class="small">Ground floor</text>
+  <rect x="22" y="74" width="90" height="30" rx="15" fill="white" stroke="#bccdc3"/>
+  <text x="67" y="94" text-anchor="middle" class="small">Voice off</text>
+  <rect x="120" y="74" width="102" height="30" rx="15" fill="#d9eee1"/>
+  <text x="171" y="94" text-anchor="middle" class="small bold">Haptics on</text>
+  <!-- The break in the room wall is the doorway. -->
+  <g stroke="#648477" stroke-width="3" stroke-linejoin="round">
+    <rect x="22" y="125" width="316" height="280" rx="4" fill="#e6f0e8"/>
+    <path d="M205 125 V186 M205 217 V250 H338" fill="none"/>
+    <rect x="109" y="273" width="62" height="43" rx="10" fill="#b6cbb3"/>
+  </g>
+  <text x="271" y="161" text-anchor="middle" class="small bold">Lecture Room</text>
+  <text x="140" y="299" text-anchor="middle" font-size="12">Planter</text>
+  <path d="M65 359 L90 262 L146 201 H271" fill="none" stroke="#007e70" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="271" cy="201" r="7" fill="#007e70" stroke="white" stroke-width="3"/>
+  <path d="M0 -15 L10 10 L0 6 L-10 10 Z" transform="translate(65 359) rotate(14)" fill="#164e86" stroke="white" stroke-width="2"/>
+  <rect x="231" y="360" width="94" height="31" rx="15" fill="white" stroke="#bccdc3"/>
+  <text x="278" y="380" text-anchor="middle" class="small">Whole map</text>
+  <path d="M22 425 H338" stroke="#ccd9cf"/>
+  <path d="M32 473 V456 Q32 449 39 449 H56 M49 441 L57 449 L49 457" fill="none" stroke="#007e70" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="74" y="462" font-size="22" class="bold">Turn right in 3 m</text>
+  <text x="74" y="485" class="small">Lecture Room · 8 m remaining</text>
+  <rect x="22" y="504" width="316" height="36" rx="12" fill="white" stroke="#bccdc3"/>
+  <text x="180" y="527" text-anchor="middle" class="small bold">I’m at a Spot</text>
+</svg>
