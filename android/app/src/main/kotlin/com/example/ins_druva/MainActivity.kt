@@ -10,6 +10,8 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.StreamHandler {
     private lateinit var indoorFiles: IndoorFiles
+    private lateinit var indoorFeedback: IndoorFeedback
+    private lateinit var indoorHeading: IndoorHeading
     private lateinit var walk: WalkStream
     private lateinit var manager: SensorManager
     private val types = listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_MAGNETIC_FIELD)
@@ -19,6 +21,10 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
         super.configureFlutterEngine(engine)
         manager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val messenger = engine.dartExecutor.binaryMessenger
+        indoorFeedback = IndoorFeedback(applicationContext)
+        indoorHeading = IndoorHeading(manager)
+        MethodChannel(messenger, "druva/indoorFeedback").setMethodCallHandler(indoorFeedback)
+        EventChannel(messenger, "druva/indoorHeading").setStreamHandler(indoorHeading)
         indoorFiles = IndoorFiles(this)
         MethodChannel(messenger, "druva/indoorFiles").setMethodCallHandler(indoorFiles)
         MethodChannel(messenger, "druva/info").setMethodCallHandler { call, result ->
@@ -84,6 +90,8 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
     }
 
     override fun onDestroy() {
+        if (::indoorHeading.isInitialized) indoorHeading.onCancel(null)
+        if (::indoorFeedback.isInitialized) indoorFeedback.close()
         if (::indoorFiles.isInitialized) indoorFiles.close()
         onCancel(null)
         if (::walk.isInitialized) walk.onCancel(null)

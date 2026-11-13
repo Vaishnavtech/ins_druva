@@ -1,382 +1,743 @@
 import 'dart:async';
 import 'dart:math' as math;
-
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'indoor_floor_plan.dart';
+import 'indoor_feedback.dart';
 import 'indoor_files.dart';
 import 'indoor_guidance.dart';
+import 'indoor_hud.dart';
 import 'indoor_map.dart';
+import 'indoor_scene.dart';
+import 'indoor_selection.dart';
 
 class IndoorPage extends StatefulWidget {
   const IndoorPage({super.key});
-
   @override
   State<IndoorPage> createState() => _IndoorPageState();
 }
 
-class _IndoorPageState extends State<IndoorPage> {
+class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
+  IndoorSelection? _selection;
   IndoorMap? _map;
-  List<Offset>? _route;
-  double? _progress;
-
-  void _updateRoute() {
-    final start = _start, end = _destination;
-    _route = start == null || end == null || start == end
-        ? null
-        : _map?.route(start.arrival, end.arrival);
-  }
-
-  IndoorFeature? _start, _destination;
-  IndoorGuidance? _guidance;
-  StreamSubscription<dynamic>? _walk;
-  String? _message;
-  bool _loading = true;
+  IndoorGuidance? _guide;
+  late final IndoorFeedback _feedback;
+  StreamSubscription<dynamic>? _motion;
+  StreamSubscription<double?>? _compass;
+  Future<void> _shutdown = Future.value();
+  final _clock = Stopwatch(), _paintClock = Stopwatch()..start();
+  Timer? _tick, _overviewReturn, _hideControls;
+  bool _busy = true,
+      _voice = false,
+      _voiceBusy = false,
+      _summary = false,
+      _following = true,
+      _extra = false,
+      _interrupted = false,
+      _autoOverview = true;
+  int _camera = 0, _lastOverview = 0, _session = 0;
+  double? _previewHeading;
+  double _webProgress = 0;
+  bool _webPreview = false;
+  String? _fileError;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _feedback = IndoorFeedback(onNotice: _notice);
+    _feedback.loadVoice().then((on) {
+      if (mounted) setState(() => _voice = on);
+    });
     _load(
       () async =>
           await IndoorFiles.last() ?? await IndoorFiles.open(sample: true),
     );
   }
 
+  void _notice(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
   Future<void> _load(Future<IndoorMap?> Function() read) async {
     setState(() {
-      _loading = true;
-      _message = null;
+      _busy = true;
+      _fileError = null;
     });
     try {
       final map = await read();
       if (!mounted || map == null) return;
+      _selection?.dispose();
       _map = map;
-      _start = map.spots.firstOrNull;
-      _destination = map.spots.skip(1).firstOrNull;
-      _updateRoute();
-    } catch (error) {
-      if (mounted) _message = 'Could not open the floor map. $error';
+      _selection = IndoorSelection(map)..addListener(_refresh);
+      _following = true;
+      _camera++;
+      await _startCompass();
+    } catch (e) {
+      if (mounted) {
+        _fileError =
+            'Could not open this map. ${e is PlatformException ? e.message : e}';
+        if (_map != null) _notice(_fileError!);
+      }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) setState(() => _busy = false);
     }
   }
 
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _startCompass() async {
+    await _compass?.cancel();
+    _compass = null;
+    _previewHeading = null;
+    if (!mounted || _guide != null || kIsWeb || _map?.magneticUpDegrees == null)
+      return;
+    _compass = IndoorFeedback.magneticHeadings.listen((raw) {
+      if (!mounted || _guide != null) return;
+      if (raw == null) return;
+      final heading = raw - _map!.magneticUpDegrees! * math.pi / 180;
+      final d = heading - (_previewHeading ?? heading);
+      if (_previewHeading == null ||
+          math.atan2(math.sin(d), math.cos(d)).abs() > .025)
+        setState(() => _previewHeading = heading);
+    }, onError: (Object _) {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_guide != null) return;
+    if (state == AppLifecycleState.paused) {
+      _compass?.cancel();
+      _compass = null;
+    }
+    if (state == AppLifecycleState.resumed && !_busy)
+      unawaited(_startCompass());
+  }
+
   void _begin() {
-    final map = _map!, start = _start!, destination = _destination!;
-    final route = _route;
-    if (route == null || route.isEmpty) {
-      setState(() => _message = 'No walkable route connects these locations.');
+    final s = _selection!;
+    if (s.route == null ||
+        s.start == null ||
+        s.destination == null ||
+        _guide != null)
+      return;
+    if (kIsWeb) {
+      setState(() {
+        _webPreview = true;
+        _webProgress = 0;
+      });
       return;
     }
-    final guidance = IndoorGuidance(
-      map: map,
-      start: start,
-      destination: destination,
-      route: route,
+    _feedback.reset();
+    _guide = IndoorGuidance(
+      map: _map!,
+      start: s.start!,
+      destination: s.destination!,
+      route: s.route!,
     );
-    setState(() {
-      _guidance = guidance;
-      _message = null;
+    _clock
+      ..reset()
+      ..start();
+    _following = true;
+    _camera++;
+    _extra = false;
+    _autoOverview = true;
+    _lastOverview = 0;
+    _compass?.cancel();
+    _compass = null;
+    _listen();
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      final g = _guide;
+      if (!mounted || g == null || _summary) return;
+      if (_autoOverview &&
+          _following &&
+          g.moving &&
+          g.aligned &&
+          !g.needsAnchor &&
+          g.distanceToCueMetres > 24 &&
+          _clock.elapsed.inSeconds - _lastOverview >= 150) {
+        _lastOverview = _clock.elapsed.inSeconds;
+        _following = false;
+        _camera++;
+        _overviewReturn = Timer(const Duration(seconds: 3), () {
+          if (mounted && !_summary && _autoOverview)
+            setState(() {
+              _following = true;
+              _camera++;
+            });
+        });
+      }
+      setState(() {});
     });
-    if (guidance.arrived) return;
-    _walk = const EventChannel('druva/walk')
-        .receiveBroadcastStream({'indoor': true})
+    setState(() {});
+  }
+
+  Future<void> _listen() async {
+    final g = _guide!;
+    final token = ++_session;
+    await _shutdown;
+    if (!mounted || token != _session) return;
+    _interrupted = false;
+    _motion = const EventChannel('druva/walk')
+        .receiveBroadcastStream({'indoor': true, 'pathHz': 10, 'headingHz': 10})
         .listen(
           (event) {
-            if (!mounted || _guidance != guidance || !guidance.update(event))
-              return;
-            if (guidance.arrived) _cancelWalk();
-            setState(() {});
+            if (!mounted || token != _session || !g.update(event)) return;
+            _feedback.observe(g);
+            if (_paintClock.elapsedMilliseconds >= 65) {
+              _paintClock.reset();
+              setState(() {});
+            }
           },
-          onError: (Object error) {
-            if (!mounted || _guidance != guidance) return;
-            _end('Walk tracking is unavailable. $error');
+          onError: (Object e) {
+            if (mounted && token == _session)
+              _interrupt(e is PlatformException ? e.message : null);
           },
           onDone: () {
-            if (mounted && _guidance == guidance && !guidance.arrived) {
-              _end('Walk tracking ended.');
-            }
+            if (mounted && token == _session) _interrupt(null);
           },
         );
   }
 
-  void _cancelWalk() {
-    _walk?.cancel();
-    _walk = null;
+  void _disconnect() {
+    _session++;
+    final sub = _motion;
+    _motion = null;
+    if (sub != null) _shutdown = sub.cancel();
   }
 
-  void _end([String? message]) {
-    _cancelWalk();
+  void _interrupt(String? message) {
+    _disconnect();
+    _guide?.interrupt();
+    _interrupted = true;
+    if (message != null) _notice(message);
+    setState(() {});
+  }
+
+  void _finish() {
+    _disconnect();
+    _feedback.reset();
+    _clock.stop();
+    _tick?.cancel();
+    _overviewReturn?.cancel();
+    _hideControls?.cancel();
     setState(() {
-      _guidance = null;
-      _message = message;
+      _summary = true;
+      _following = false;
+      _camera++;
     });
+  }
+
+  void _again() {
+    _selection!.reset();
+    setState(() {
+      _guide = null;
+      _summary = false;
+      _extra = false;
+      _following = true;
+      _camera++;
+    });
+    _startCompass();
+  }
+
+  Future<void> _voiceTap() async {
+    if (_voiceBusy) return;
+    _voiceBusy = true;
+    try {
+      final enabled = await _feedback.setVoice(!_voice);
+      if (mounted) setState(() => _voice = enabled);
+    } finally {
+      _voiceBusy = false;
+    }
+  }
+
+  void _cameraTap() {
+    _overviewReturn?.cancel();
+    _autoOverview = false;
+    setState(() {
+      _following = !_following;
+      _camera++;
+    });
+  }
+
+  void _explore() {
+    _overviewReturn?.cancel();
+    _autoOverview = false;
+    if (_following) setState(() => _following = false);
+  }
+
+  void _controls() {
+    _hideControls?.cancel();
+    setState(() => _extra = !_extra);
+    if (_extra)
+      _hideControls = Timer(const Duration(seconds: 8), () {
+        if (mounted) setState(() => _extra = false);
+      });
+  }
+
+  Future<void> _chooseLocation({required bool align}) async {
+    final g = _guide;
+    if (g == null) return;
+    final points = _map!.spots
+        .where((s) => !align || (s.points.first - g.position).distance > 0.5)
+        .toList();
+    final choice = await showModalBottomSheet<IndoorFeature>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (c) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text(
+                align
+                    ? 'Point the top of your phone toward a visible location, then tap its name.'
+                    : 'Where are you standing?',
+                style: Theme.of(c).textTheme.titleMedium,
+              ),
+            ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final s in points)
+                    ListTile(
+                      title: Text(s.name),
+                      subtitle: s.hint.isEmpty ? null : Text(s.hint),
+                      onTap: () => Navigator.pop(c, s),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null || _guide != g || _summary) return;
+    if (align) {
+      final d = choice.points.first - g.position;
+      if (!g.alignManually(math.atan2(d.dx, d.dy)))
+        _notice(
+          'Hold your phone level and try again when a fresh heading is available.',
+        );
+    } else {
+      if (!g.reanchor(choice)) {
+        _notice(
+          'No walkable route connects this location to your destination.',
+        );
+        return;
+      }
+      if (_interrupted) unawaited(_listen());
+      _feedback.observe(g);
+    }
+    setState(() {});
+  }
+
+  Future<void> _details() async {
+    final g = _guide!;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (c) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text('${_selection!.start!.name} → ${g.destination.name}'),
+              subtitle: Text(
+                '${indoorDistance(_selection!.distanceMetres!)} planned · ${indoorDistance(g.walkedMetres)} walked · ${elapsedTime(_clock.elapsed)}',
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.my_location),
+              title: const Text('Confirm current Spot'),
+              onTap: () => Navigator.pop(c, 'anchor'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.explore_outlined),
+              title: const Text('Align direction'),
+              onTap: () => Navigator.pop(c, 'align'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null || g != _guide || _summary) return;
+    await _chooseLocation(align: action == 'align');
   }
 
   @override
   void dispose() {
-    _cancelWalk();
+    WidgetsBinding.instance.removeObserver(this);
+    _disconnect();
+    _compass?.cancel();
+    _feedback.dispose();
+    _selection?.dispose();
+    _tick?.cancel();
+    _overviewReturn?.cancel();
+    _hideControls?.cancel();
+    _clock.stop();
     super.dispose();
   }
 
-  Widget _spots(
-    String label,
-    Iterable<IndoorFeature> spots,
-    IndoorFeature? selected,
-    ValueChanged<IndoorFeature> choose, {
-    Color? color,
-  }) {
-    return InputDecorator(
-      decoration: InputDecoration(
-        labelText: label,
-        icon: color == null ? null : Icon(Icons.circle, size: 12, color: color),
+  Widget _header() {
+    return IndoorGlass(
+      child: Row(
+        children: [
+          if (_selection?.canGoBack != true && !_webPreview)
+            IconButton(
+              tooltip: 'Return to walk',
+              icon: const Icon(Icons.arrow_back),
+              onPressed: () => Navigator.maybePop(context),
+            )
+          else
+            const SizedBox(width: 14),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _map?.name ?? 'Indoor navigation',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  if (_map != null)
+                    Text(
+                      _map!.levelName,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xffbad0ca),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          if (!_busy && !kIsWeb && !_summary && !_webPreview)
+            PopupMenuButton<bool>(
+              tooltip: 'Choose floor map',
+              icon: const Icon(Icons.folder_open_outlined),
+              onSelected: (demo) => _load(() => IndoorFiles.open(sample: demo)),
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: false, child: Text('Import map')),
+                PopupMenuItem(value: true, child: Text('Use sample map')),
+              ],
+            ),
+        ],
       ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<IndoorFeature>(
-          isExpanded: true,
-          value: selected,
-          items: [
-            for (final spot in spots)
-              DropdownMenuItem(value: spot, child: Text(spot.name)),
-          ],
-          onChanged: (spot) {
-            if (spot != null)
-              setState(() {
-                _message = null;
-                choose(spot);
-              });
-          },
+    );
+  }
+
+  Widget _side(
+    IconData icon,
+    String name,
+    VoidCallback tap, {
+    bool back = false,
+  }) {
+    return IndoorGlass(
+      radius: 14,
+      child: Tooltip(
+        message: name,
+        child: TextButton(
+          style: TextButton.styleFrom(
+            minimumSize: const Size(52, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            foregroundColor: Colors.white,
+          ),
+          onPressed: tap,
+          child: back ? const Text('‹ Back') : Icon(icon, semanticLabel: name),
         ),
       ),
     );
   }
 
-  Offset? _previewPosition(List<Offset>? route) {
-    if (_progress == null || route == null || route.isEmpty) return null;
-    var metres = IndoorMap.pathLength(route) * _progress!;
-    for (var i = 1; i < route.length; i++) {
-      final length = (route[i] - route[i - 1]).distance;
-      if (length > 0 && metres <= length) {
-        return Offset.lerp(route[i - 1], route[i], metres / length);
-      }
-      metres -= length;
+  Widget _summaryStrip(IndoorGuidance g) => IndoorGlass(
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                g.arrived ? 'Walk complete' : 'Navigation ended',
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              Text(
+                '${indoorDistance(g.walkedMetres)} walked · ${elapsedTime(_clock.elapsed)}',
+              ),
+            ],
+          ),
+          TextButton(onPressed: _again, child: const Text('Navigate again')),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Offset? _previewPoint(List<Offset> path) {
+    if (path.isEmpty) return null;
+    var distance = IndoorMap.pathLength(path) * _webProgress;
+    for (var i = 1; i < path.length; i++) {
+      final leg = (path[i] - path[i - 1]).distance;
+      if (leg > 0 && distance <= leg)
+        return Offset.lerp(path[i - 1], path[i], distance / leg);
+      distance -= leg;
     }
-    return route.last;
+    return path.last;
   }
 
   @override
   Widget build(BuildContext context) {
-    final map = _map, guidance = _guidance;
-    final route = guidance?.route ?? _route;
-    final distance = route == null ? null : IndoorMap.pathLength(route);
-    final preview = _progress != null;
-    final theme = Theme.of(context).textTheme;
-    return Scaffold(
-      backgroundColor: const Color(0xff101b21),
-      appBar: AppBar(
-        backgroundColor: const Color(0xff101b21),
-        title: const Text('Indoor navigation'),
-        actions: [
-          if (!_loading && guidance == null && !preview && !kIsWeb)
-            PopupMenuButton<bool>(
-              icon: const Icon(Icons.folder_open_outlined),
-              tooltip: 'Choose floor map',
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: false, child: Text('Open floor map')),
-                PopupMenuItem(value: true, child: Text('Use sample map')),
-              ],
-              onSelected: (sample) =>
-                  _load(() => IndoorFiles.open(sample: sample)),
-            ),
-        ],
-      ),
-      body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(18, 8, 18, 20),
-              children: [
-                if (_loading)
-                  const LinearProgressIndicator()
-                else if (map != null) ...[
-                  Text(
-                    map.levelName,
-                    style: theme.labelLarge?.copyWith(
-                      color: const Color(0xffa6b9c2),
+    final g = _guide, s = _selection, m = _map;
+    final live = g != null && !_summary;
+    final tray = s?.trayOpen ?? false;
+    final back = s?.canGoBack == true && g == null;
+    final safe = MediaQuery.paddingOf(context);
+    final short = MediaQuery.sizeOf(context).height < 500;
+    final dockHeight = live
+        ? 72.0
+        : short
+        ? 78.0
+        : 104.0;
+    final route = g?.route ?? s?.route ?? const <Offset>[];
+    return PopScope(
+      canPop: !back && !_webPreview,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_webPreview) {
+          setState(() => _webPreview = false);
+        } else {
+          s?.back();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: indoorInk,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (m != null && s != null)
+              IndoorScene(
+                key: ObjectKey(m),
+                map: m,
+                route: route,
+                start: s.start,
+                destination: s.destination,
+                candidate: g == null ? s.candidate : null,
+                position:
+                    g?.position ?? (_webPreview ? _previewPoint(route) : null),
+                phoneBearing: g == null ? _previewHeading : g.phoneBearing,
+                courseBearing: g?.courseBearing,
+                progressMetres:
+                    g?.progressMetres ??
+                    (_webPreview
+                        ? IndoorMap.pathLength(route) * _webProgress
+                        : 0),
+                navigating: live,
+                arrived: g?.arrived ?? false,
+                finished: _summary && g!.arrived,
+                following: _following,
+                cameraRequest: _camera,
+                onExplore: _explore,
+                onSelect: g == null && !_webPreview ? s.pick : null,
+                nextWaypoint: g?.nextWaypoint,
+                cueKey: g?.maneuverKey,
+                padding: EdgeInsets.fromLTRB(
+                  16 + safe.left,
+                  76 + safe.top,
+                  16 + safe.right,
+                  dockHeight + (tray && g == null ? 64 : 0) + safe.bottom,
+                ),
+              ),
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                child: Stack(
+                  children: [
+                    Align(
+                      alignment: Alignment.topCenter,
+                      child: live ? TurnBanner(guidance: g) : _header(),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    map.name,
-                    style: theme.headlineMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: ColoredBox(
-                      color: const Color(0xff18292f),
-                      child: AspectRatio(
-                        aspectRatio: 1.65,
-                        child: Semantics(
-                          image: true,
-                          label: 'Floor plan of ${map.name}',
-                          child: CustomPaint(
-                            painter: IndoorFloorPlan(
-                              map,
-                              route,
-                              _start,
-                              _destination,
-                              guidance?.position ?? _previewPosition(route),
+                    if (_busy) const Center(child: CircularProgressIndicator()),
+                    if (!_busy && m == null)
+                      Center(
+                        child: IndoorGlass(
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _fileError ??
+                                      'Open a floor map from Map Studio.',
+                                ),
+                                FilledButton(
+                                  onPressed: () =>
+                                      _load(() => IndoorFiles.open()),
+                                  child: const Text('Import map'),
+                                ),
+                                TextButton(
+                                  onPressed: () => _load(
+                                    () => IndoorFiles.open(sample: true),
+                                  ),
+                                  child: const Text('Use sample map'),
+                                ),
+                              ],
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          guidance?.instruction ??
-                              (preview ? 'Route preview' : 'Walking route'),
-                          style: theme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.w600,
+                    if (s != null && !_busy)
+                      Positioned(
+                        bottom: 0,
+                        left: 0,
+                        right: 0,
+                        child: _summary
+                            ? _summaryStrip(g!)
+                            : live
+                            ? TripStrip(
+                                guidance: g,
+                                onDetails: _details,
+                                onEnd: _finish,
+                              )
+                            : _webPreview
+                            ? IndoorGlass(
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Slider(
+                                        value: _webProgress,
+                                        onChanged: (v) =>
+                                            setState(() => _webProgress = v),
+                                      ),
+                                    ),
+                                    TextButton(
+                                      onPressed: () =>
+                                          setState(() => _webPreview = false),
+                                      child: const Text('Edit route'),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            : IndoorSelectionDock(
+                                selection: s,
+                                onStart: _begin,
+                              ),
+                      ),
+                    if (back &&
+                        !_webPreview &&
+                        s!.step == IndoorSelectionStep.review &&
+                        !kIsWeb)
+                      Positioned(
+                        right: 0,
+                        bottom: dockHeight + 54,
+                        child: _side(
+                          _voice
+                              ? Icons.volume_up_outlined
+                              : Icons.volume_off_outlined,
+                          _voice ? 'Mute voice' : 'Enable voice',
+                          _voiceTap,
+                        ),
+                      ),
+                    if (back && !_webPreview)
+                      Positioned(
+                        right: 0,
+                        bottom: dockHeight + (tray ? 64 : 0),
+                        child: _side(
+                          Icons.chevron_left,
+                          'Previous selection',
+                          s!.back,
+                          back: true,
+                        ),
+                      ),
+                    if (live)
+                      Positioned(
+                        right: 0,
+                        bottom: 65,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (!g.moving || _extra) ...[
+                              _side(
+                                _voice
+                                    ? Icons.volume_up_outlined
+                                    : Icons.volume_off_outlined,
+                                _voice ? 'Mute voice' : 'Enable voice',
+                                _voiceTap,
+                              ),
+                              const SizedBox(height: 6),
+                              _side(
+                                _following
+                                    ? Icons.zoom_out_map
+                                    : Icons.my_location,
+                                _following ? 'Whole map' : 'Follow me',
+                                _cameraTap,
+                              ),
+                            ] else
+                              _side(
+                                Icons.tune,
+                                'Navigation controls',
+                                _controls,
+                              ),
+                          ],
+                        ),
+                      ),
+                    if (live && !g.arrived && (g.needsAnchor || !g.aligned))
+                      Positioned(
+                        left: 0,
+                        bottom: 65,
+                        right: 65,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: IndoorGlass(
+                            child: TextButton.icon(
+                              icon: Icon(
+                                g.needsAnchor
+                                    ? Icons.my_location
+                                    : Icons.explore_outlined,
+                              ),
+                              onPressed: () =>
+                                  _chooseLocation(align: !g.needsAnchor),
+                              label: Text(
+                                g.needsAnchor
+                                    ? 'Confirm current Spot'
+                                    : 'Align direction',
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                      if (distance != null)
-                        Text(
-                          '${(guidance?.remainingMetres ?? distance * (1 - (_progress ?? 0))).toStringAsFixed(1)} m',
-                          style: theme.titleMedium?.copyWith(
-                            color: IndoorFloorPlan.aqua,
-                          ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  if (guidance == null && !preview) ...[
-                    if (map.spots.length < 2)
-                      const Text(
-                        'Add a start and destination in Map Studio to plan a route.',
-                      )
-                    else ...[
-                      _spots(
-                        'From',
-                        map.spots,
-                        _start,
-                        (spot) {
-                          _start = spot;
-                          _updateRoute();
-                        },
-                        color: IndoorFloorPlan.aqua,
-                      ),
-                      _spots(
-                        'To',
-                        map.spots,
-                        _destination,
-                        (spot) {
-                          _destination = spot;
-                          _updateRoute();
-                        },
-                        color: IndoorFloorPlan.orange,
-                      ),
-                      if (_start != _destination && route == null)
-                        const Text('No walkable route connects these locations.'),
-                      const SizedBox(height: 14),
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: IndoorFloorPlan.aqua,
-                          foregroundColor: const Color(0xff102723),
-                        ),
-                        icon: Icon(
-                          kIsWeb
-                              ? Icons.route_outlined
-                              : Icons.navigation_outlined,
-                        ),
-                        label: Text(
-                          kIsWeb ? 'Preview route' : 'Start guidance',
-                        ),
-                        onPressed: route == null
-                            ? null
-                            : kIsWeb
-                            ? () => setState(() => _progress = 0)
-                            : _begin,
-                      ),
-                      if (!kIsWeb)
-                        TextButton(
-                          onPressed: route == null
-                              ? null
-                              : () => setState(() => _progress = 0),
-                          child: const Text('Preview route'),
-                        ),
-                    ],
-                  ] else if (preview) ...[
-                    Text('${_start!.name} → ${_destination!.name}'),
-                    const SizedBox(height: 8),
-                    Slider(
-                      value: _progress!,
-                      activeColor: IndoorFloorPlan.aqua,
-                      semanticFormatterCallback: (v) =>
-                          '${(v * 100).round()} percent of route',
-                      onChanged: (v) => setState(() => _progress = v),
-                    ),
-                    TextButton(
-                      onPressed: () => setState(() => _progress = null),
-                      child: const Text('Edit route'),
-                    ),
-                  ] else if (guidance != null) ...[
-                    Text('Destination · ${guidance.destination.name}'),
-                    if (guidance.trackingNotice case final notice?)
-                      Text(notice),
-                    if (guidance.needsAnchor && !guidance.arrived)
-                      _spots(
-                        'Confirm your current Spot',
-                        guidance.map.spots,
-                        null,
-                        (spot) {
-                          if (!guidance.reanchor(spot)) {
-                            _message =
-                                'No route from this Spot to the destination.';
-                          } else if (guidance.arrived) {
-                            _cancelWalk();
-                          }
-                        },
-                      )
-                    else if (!guidance.aligned && !guidance.arrived)
-                      _spots(
-                        'Point your phone toward a visible Spot, then select it',
-                        guidance.map.spots.where(
-                          (s) =>
-                              (s.points.first - guidance.position).distance >
-                              0.01,
-                        ),
-                        null,
-                        (spot) {
-                          final delta = spot.points.first - guidance.position;
-                          if (!guidance.alignManually(
-                            math.atan2(delta.dx, delta.dy),
-                          )) {
-                            _message =
-                                'Waiting for a fresh phone heading. Try again.';
-                          }
-                        },
-                      ),
-                    OutlinedButton(
-                      onPressed: _end,
-                      child: Text(guidance.arrived ? 'Done' : 'End guidance'),
-                    ),
                   ],
-                ],
-                if (_message case final message?) Text(message),
-              ],
+                ),
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
