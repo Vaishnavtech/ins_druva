@@ -1,6 +1,7 @@
 import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 import 'indoor_guidance.dart';
+import 'astra/astra_navigation.dart';
 
 const indoorInk = Color(0xff0d1923);
 const indoorMint = Color(0xffb8eccb);
@@ -72,7 +73,11 @@ class TurnBanner extends StatelessWidget {
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 260);
-    final title = arrival ? 'Are you at ${g.destination.name}?' : g.instruction;
+    final title = arrival
+        ? (g is AstraGuidance
+              ? 'Destination nearby'
+              : 'Are you at ${g.destination.name}?')
+        : g.instruction;
     final tile = IndoorGlass(
       radius: 16,
       glossy: true,
@@ -86,10 +91,10 @@ class TurnBanner extends StatelessWidget {
         glossy: true,
         radius: 16,
         child: Container(
-          alignment: Alignment.centerLeft,
           constraints: const BoxConstraints(minHeight: 68),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -103,7 +108,9 @@ class TurnBanner extends StatelessWidget {
               ),
               if (!arrival)
                 Text(
-                  status
+                  g is AstraGuidance
+                      ? g.statusDetail
+                      : status
                       ? (g.needsAnchor
                             ? 'Choose a location you recognize'
                             : 'Point toward a visible landmark')

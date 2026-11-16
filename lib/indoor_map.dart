@@ -65,11 +65,18 @@ class _Candidate {
 /// doorway edges, including separate vertex IDs for islands that touch at a tip.
 class IndoorMap {
   IndoorMap._(this.id, this.name, this.levelId, this.levelName, this.features,
-      this._vertices, this._triangles, this.magneticUpDegrees, double scale)
+      this._vertices, this._triangles, this.magneticUpDegrees, double scale, {this.geographic})
       : _pointTolerance = 1e-8*scale, _areaTolerance = 1e-8*scale*scale;
 
   final String id, name, levelId, levelName;
   final double? magneticUpDegrees;
+  final Map<String,dynamic>? geographic;
+  List<double> get astraMesh => [
+    for (final t in _triangles) ...[
+      t.a.dx,t.a.dy,t.b.dx,t.b.dy,t.c.dx,t.c.dy,
+      ...t.neighbours.map((n) => n.toDouble()),
+    ],
+  ];
   final List<IndoorFeature> features;
   late final spots = List<IndoorFeature>.unmodifiable(features.where((f) => f.type == 'spot'));
   final List<Offset> _vertices;
@@ -148,7 +155,8 @@ class IndoorMap {
     _validateEdges(triangles);
     final result = IndoorMap._(_name(obj['id'],'missing map ID'), _name(obj['name'],'missing map name'),
         _name(level['id'],'missing floor ID'), _name(level['name'],'missing floor name'),
-        List.unmodifiable(features), vertices,triangles,up,scale);
+        List.unmodifiable(features), vertices,triangles,up,scale,
+        geographic: cal['geographic'] is Map<String,dynamic> ? Map.unmodifiable(cal['geographic']) : null);
     for (final spot in result.spots) {
       if (!result.contains(spot.arrival)) _invalid('${spot.name} has no walkable arrival point');
     }

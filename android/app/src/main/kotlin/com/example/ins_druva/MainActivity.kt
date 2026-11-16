@@ -9,6 +9,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.StreamHandler {
+    private lateinit var astra: AstraNavigation
     private lateinit var indoorFiles: IndoorFiles
     private lateinit var indoorFeedback: IndoorFeedback
     private lateinit var indoorHeading: IndoorHeading
@@ -21,6 +22,9 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
         super.configureFlutterEngine(engine)
         manager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val messenger = engine.dartExecutor.binaryMessenger
+        astra = AstraNavigation(this)
+        MethodChannel(messenger, "astra/control").setMethodCallHandler(astra)
+        EventChannel(messenger, "astra/estimates").setStreamHandler(astra)
         indoorFeedback = IndoorFeedback(applicationContext)
         indoorHeading = IndoorHeading(manager)
         MethodChannel(messenger, "druva/indoorFeedback").setMethodCallHandler(indoorFeedback)
@@ -89,7 +93,20 @@ class MainActivity : FlutterActivity(), SensorEventListener, EventChannel.Stream
         super.onActivityResult(requestCode, resultCode, data)
     }
 
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (::astra.isInitialized) astra.permissionResult(requestCode)
+    }
+    override fun onPause() {
+        if (::astra.isInitialized) astra.foreground(false)
+        super.onPause()
+    }
+    override fun onResume() {
+        super.onResume()
+        if (::astra.isInitialized) astra.foreground(true)
+    }
     override fun onDestroy() {
+        if (::astra.isInitialized) astra.close()
         if (::indoorHeading.isInitialized) indoorHeading.onCancel(null)
         if (::indoorFeedback.isInitialized) indoorFeedback.close()
         if (::indoorFiles.isInitialized) indoorFiles.close()

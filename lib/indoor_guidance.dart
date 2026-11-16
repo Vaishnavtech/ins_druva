@@ -340,4 +340,32 @@ class IndoorGuidance {
     _setRoute(newRoute);
     reroutes++;
   }
+
+  /// Navigation-only seam: a separate estimator supplies an already integrated
+  /// map pose. The original walking/INS pipeline is not changed or reintegrated.
+  void acceptNavigationEstimate({
+    required Offset pose,
+    required bool hasAlignment,
+    required bool uncertain,
+    required double walked,
+    required double timestamp,
+    double? phone,
+    double? course,
+    double speed = 0,
+  }) {
+    final delta = pose - position;
+    position = pose;
+    phoneBearing = phone;
+    courseBearing = course;
+    _frameToMap = hasAlignment ? 0 : null;
+    needsAnchor = uncertain;
+    walkedMetres = walked;
+    _observeMovement(speed, .1);
+    if (!uncertain && hasAlignment && route.length > 1) {
+      _advance((timestamp * 1e9).round(), delta);
+    } else {
+      arrived = false;
+      nextWaypoint = null;
+    }
+  }
 }

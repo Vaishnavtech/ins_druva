@@ -22,6 +22,10 @@ class IndoorScene extends StatefulWidget {
     this.candidate,
     this.position,
     this.phoneBearing,
+    this.navigationBearing,
+    this.uncertaintyMetres = 0,
+    this.constrainUncertainty = false,
+    this.correctionVersion = 0,
     this.courseBearing,
     this.progressMetres = 0,
     this.navigating = false,
@@ -40,6 +44,10 @@ class IndoorScene extends StatefulWidget {
   final IndoorFeature? start, destination, candidate;
   final Offset? position, nextWaypoint;
   final double? phoneBearing, courseBearing;
+  final double? navigationBearing;
+  final double uncertaintyMetres;
+  final bool constrainUncertainty;
+  final int correctionVersion;
   final double progressMetres;
   final bool navigating, arrived, finished, following;
   final int cameraRequest;
@@ -115,7 +123,10 @@ class _IndoorSceneState extends State<IndoorScene>
     super.initState();
     _pointFrom = _pointTo = widget.position;
     _headingFrom = _headingTo =
-        widget.phoneBearing ?? widget.courseBearing ?? 0;
+        widget.navigationBearing ??
+        widget.phoneBearing ??
+        widget.courseBearing ??
+        0;
   }
 
   bool _started = false;
@@ -230,13 +241,24 @@ class _IndoorSceneState extends State<IndoorScene>
     if (reset) {
       _run(_entry);
     }
-    final next = widget.phoneBearing ?? widget.courseBearing ?? _headingTo;
+    final next =
+        widget.navigationBearing ??
+        widget.courseBearing ??
+        widget.phoneBearing ??
+        _headingTo;
     if (widget.position != _pointTo || _angle(next - _headingTo).abs() > .008) {
       _pointFrom = _point ?? widget.position;
       _pointTo = widget.position ?? _pointFrom;
       _headingFrom = _bearing;
       _headingTo = next;
       _run(_motion);
+      if (widget.correctionVersion != old.correctionVersion ||
+          (_pointFrom != null &&
+              _pointTo != null &&
+              !widget.map.canWalkStraight(_pointFrom!, _pointTo!))) {
+        // A correction is not measured travel. Do not animate it through a wall.
+        _pointFrom = _pointTo;
+      }
     }
     if (old.candidate != widget.candidate && widget.candidate != null)
       _run(_pin);
@@ -654,11 +676,40 @@ class _FloorPainter extends CustomPainter {
     if (world == null || w.finished) return;
     final p = _project(world);
     if (p == null) return;
+    if (w.uncertaintyMetres > 0) {
+      // Qualitative dispersion, constrained only when map recovery is enabled.
+      final outline = <Offset>[];
+      for (var i = 0; i < 36; i++) {
+        final angle = i * 2 * math.pi / 36;
+        final direction = Offset(math.cos(angle), math.sin(angle));
+        var radius = w.uncertaintyMetres.clamp(.5, 15.0);
+        if (w.constrainUncertainty && w.map.contains(world)) {
+          var low = 0.0, high = radius;
+          for (var j = 0; j < 8; j++) {
+            final mid = (low + high) / 2;
+            if (w.map.canWalkStraight(world, world + direction * mid)) {
+              low = mid;
+            } else {
+              high = mid;
+            }
+          }
+          radius = low;
+        }
+        final q = _project(world + direction * radius);
+        if (q != null) outline.add(q);
+      }
+      if (outline.length > 2) {
+        final halo = Path()..addPolygon(outline, true);
+        c.drawPath(halo, _fill(const Color(0x244dc5bc)));
+        c.drawPath(halo, _line(const Color(0x998fe0d3), 1.2));
+      }
+    }
     c.drawCircle(p, 12, _fill(const Color(0x663d96bb)));
     c.drawCircle(p, 6, _fill(Colors.white));
     c.drawCircle(p, 4, _fill(const Color(0xff62c2fa)));
-    if (w.phoneBearing != null) {
-      final dir = Offset(math.sin(bearing), math.cos(bearing));
+    if (w.courseBearing != null || w.phoneBearing != null) {
+      final travel = w.courseBearing ?? w.phoneBearing!;
+      final dir = Offset(math.sin(travel), math.cos(travel));
       final tip = _project(world + dir);
       if (tip != null && (tip - p).distance > .01) {
         final h = (tip - p) / (tip - p).distance, side = Offset(-h.dy, h.dx);

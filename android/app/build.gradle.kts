@@ -16,6 +16,7 @@ android {
 
     sourceSets.getByName("androidTest").assets.srcDir(layout.buildDirectory.dir("walkReplay").get().asFile)
     defaultConfig {
+        externalNativeBuild { cmake { cppFlags += "-std=c++17" } }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.insdruva.app"
@@ -34,6 +35,7 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt") } }
 }
 
 kotlin {

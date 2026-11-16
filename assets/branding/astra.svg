@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360" viewBox="0 0 480 360" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">ASTRA</title>
+  <desc id="desc">A four-point navigation star within a tilted orbit, above a spaced geometric ASTRA wordmark. Dark ink on a transparent background.</desc>
+  <g stroke="#202B32" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="240" cy="108" rx="68" ry="29" transform="rotate(-30 240 108)"/>
+    <path d="M240 79 L247 101 L265 108 L247 115 L240 137 L233 115 L215 108 L233 101 Z" fill="#202B32" stroke="none"/>
+    <circle cx="299" cy="74" r="4" fill="#202B32" stroke="none"/>
+    <circle cx="181" cy="142" r="4" fill="#202B32" stroke="none"/>
+  </g>
+  <g stroke="#202B32" stroke-width="3" stroke-linecap="square" stroke-linejoin="round">
+    <path d="M102 250 L116 218 L130 250 M108 238 H124"/>
+    <path d="M185 222 C180 216 164 216 162 225 C159 237 185 231 185 242 C185 253 167 253 161 247"/>
+    <path d="M215 218 H243 M229 218 V250"/>
+    <path d="M276 250 V218 H288 C305 218 305 235 288 235 H276 M288 235 L303 250"/>
+    <path d="M337 250 L351 218 L365 250 M343 238 H359"/>
+  </g>
+</svg>

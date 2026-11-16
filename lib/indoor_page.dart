@@ -11,6 +11,8 @@ import 'indoor_hud.dart';
 import 'indoor_map.dart';
 import 'indoor_scene.dart';
 import 'indoor_selection.dart';
+import 'astra/astra_navigation.dart';
+import 'astra/astra_assists.dart';
 
 class IndoorPage extends StatefulWidget {
   const IndoorPage({super.key});
@@ -22,6 +24,8 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
   IndoorSelection? _selection;
   IndoorMap? _map;
   IndoorGuidance? _guide;
+  final _astraSettings = AstraSettings();
+  bool _northUp = false;
   late final IndoorFeedback _feedback;
   StreamSubscription<dynamic>? _motion;
   StreamSubscription<double?>? _compass;
@@ -46,6 +50,8 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _astraSettings.addListener(_refresh);
+    unawaited(_astraSettings.load());
     _feedback = IndoorFeedback(onNotice: _notice);
     _feedback.loadVoice().then((on) {
       if (mounted) setState(() => _voice = on);
@@ -135,12 +141,20 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
       return;
     }
     _feedback.reset();
-    _guide = IndoorGuidance(
+    _guide = AstraGuidance(
       map: _map!,
       start: s.start!,
       destination: s.destination!,
       route: s.route!,
+      settings: _astraSettings,
+      onChange: () {
+        if (!mounted || _summary) return;
+        final g = _guide;
+        if (g != null && g.aligned && !g.needsAnchor) _feedback.observe(g);
+        setState(() {});
+      },
     );
+    unawaited((_guide as AstraGuidance).start());
     _clock
       ..reset()
       ..start();
@@ -221,6 +235,8 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
   }
 
   void _finish() {
+    if (_guide case final AstraGuidance g)
+      unawaited(g.close().then((_) => _astraSettings.load()));
     _disconnect();
     _feedback.reset();
     _clock.stop();
@@ -358,7 +374,7 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
             ),
             ListTile(
               leading: const Icon(Icons.my_location),
-              title: const Text('Confirm current Spot'),
+              title: const Text('Adjust location'),
               onTap: () => Navigator.pop(c, 'anchor'),
             ),
             ListTile(
@@ -376,6 +392,8 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (_guide case final AstraGuidance g) unawaited(g.close());
+    _astraSettings.removeListener(_refresh);
     WidgetsBinding.instance.removeObserver(this);
     _disconnect();
     _compass?.cancel();
@@ -408,7 +426,7 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    _map?.name ?? 'Indoor navigation',
+                    _map?.name ?? 'ASTRA navigation',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -418,7 +436,7 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
                   ),
                   if (_map != null)
                     Text(
-                      _map!.levelName,
+                      'ASTRA · ${_map!.levelName}',
                       style: const TextStyle(
                         fontSize: 12,
                         color: Color(0xffbad0ca),
@@ -512,6 +530,24 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
     return path.last;
   }
 
+  Future<void> _assists() async {
+    if (_map == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * .7,
+      ),
+      builder: (_) => AstraAssists(
+        settings: _astraSettings,
+        map: _map!,
+        guidance: _guide as AstraGuidance?,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final g = _guide, s = _selection, m = _map;
@@ -552,6 +588,12 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
                 position:
                     g?.position ?? (_webPreview ? _previewPoint(route) : null),
                 phoneBearing: g == null ? _previewHeading : g.phoneBearing,
+                navigationBearing: g is AstraGuidance
+                    ? (_northUp ? -(g.trueMapUp ?? 0) : g.courseBearing)
+                    : null,
+                uncertaintyMetres: g is AstraGuidance ? g.uncertaintyMetres : 0,
+                constrainUncertainty: _astraSettings.recovery,
+                correctionVersion: g is AstraGuidance ? g.correctionCount : 0,
                 courseBearing: g?.courseBearing,
                 progressMetres:
                     g?.progressMetres ??
@@ -579,11 +621,46 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
                 child: Stack(
                   children: [
-                    Align(
-                      alignment: Alignment.topCenter,
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
                       child: live ? TurnBanner(guidance: g) : _header(),
                     ),
                     if (_busy) const Center(child: CircularProgressIndicator()),
+                    if (m != null && !_summary && !_busy)
+                      Positioned(
+                        top: live ? 104 : 76,
+                        left: 0,
+                        right: 0,
+                        child: IndoorGlass(
+                          radius: 12,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                  ),
+                                  child: Text(
+                                    g is AstraGuidance
+                                        ? 'GPS ${g.gpsStatus} · ${_astraSettings.recovery ? 'Map ${g.recoveryStatus}' : 'Recovery off'}'
+                                        : 'ASTRA · ${_astraSettings.gps ? 'GPS requested' : 'GPS off'} · ${_astraSettings.recovery ? 'Map recovery' : 'Motion only'}',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                              ),
+                              TextButton.icon(
+                                onPressed: _assists,
+                                icon: const Icon(Icons.tune, size: 18),
+                                label: const Text('Assists'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     if (!_busy && m == null)
                       Center(
                         child: IndoorGlass(
@@ -685,6 +762,17 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
                           children: [
                             if (!g.moving || _extra) ...[
                               _side(
+                                Icons.explore_outlined,
+                                _northUp ? 'Travel up' : 'North up',
+                                () {
+                                  setState(() {
+                                    _northUp = !_northUp;
+                                    _camera++;
+                                  });
+                                },
+                              ),
+                              const SizedBox(height: 6),
+                              _side(
                                 _voice
                                     ? Icons.volume_up_outlined
                                     : Icons.volume_off_outlined,
@@ -726,7 +814,7 @@ class _IndoorPageState extends State<IndoorPage> with WidgetsBindingObserver {
                                   _chooseLocation(align: !g.needsAnchor),
                               label: Text(
                                 g.needsAnchor
-                                    ? 'Confirm current Spot'
+                                    ? 'Adjust location'
                                     : 'Align direction',
                               ),
                             ),
